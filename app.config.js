@@ -1,7 +1,7 @@
 // app.config.js - Enhanced configuration for HelloBuddyApp
 // Place this file in your root directory (same level as App.js)
 
-// 🔧 Helper function to validate required environment variables
+// 🔒 SECURE: Enhanced environment variable validation
 const validateEnvVars = () => {
   const requiredVars = [
     'FIREBASE_API_KEY',
@@ -22,7 +22,13 @@ const validateEnvVars = () => {
     if (process.env.NODE_ENV === 'development') {
       console.log('\n📋 Required environment variables:');
       requiredVars.forEach(varName => {
-        console.log(`   ${varName}=${process.env[varName] || 'MISSING'}`);
+        const value = process.env[varName];
+        // 🔒 SECURE: Don't log actual API keys, only show if they exist
+        if (varName === 'FIREBASE_API_KEY' && value) {
+          console.log(`   ${varName}=${value.substring(0, 8)}...${value.substring(value.length - 4)}`);
+        } else {
+          console.log(`   ${varName}=${value || 'MISSING'}`);
+        }
       });
       console.log('\n💡 Create a .env file in your project root with these variables.\n');
     }

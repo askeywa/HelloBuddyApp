@@ -1,33 +1,26 @@
-// src/services/FirebaseService.js - FIXED: Prevents multiple image loads
+// src/services/FirebaseService.js - 🔒 SECURE: Enhanced with secure configuration
 import { initializeApp } from 'firebase/app';
 import { getStorage, ref, listAll, getDownloadURL, getMetadata } from 'firebase/storage';
 import { getFirestore, doc, writeBatch } from 'firebase/firestore';
 import * as FileSystem from 'expo-file-system';
-import Constants from 'expo-constants';
 import Logger from '../utils/Logger';
 import SentryService from './SentryService';
+import SecureConfig from './SecureConfig';
 
-// SIMPLE: Secure Firebase configuration
-const firebaseConfig = {
-  apiKey: Constants.expoConfig?.extra?.firebaseApiKey,
-  authDomain: Constants.expoConfig?.extra?.firebaseAuthDomain,
-  projectId: Constants.expoConfig?.extra?.firebaseProjectId,
-  storageBucket: Constants.expoConfig?.extra?.firebaseStorageBucket,
-  messagingSenderId: Constants.expoConfig?.extra?.firebaseMessagingSenderId,
-  appId: Constants.expoConfig?.extra?.firebaseAppId
-};
+// 🔒 SECURE: Use secure configuration service
+let app, storage, db;
 
-// SIMPLE: Validate configuration
-const requiredKeys = ['apiKey', 'authDomain', 'projectId', 'storageBucket', 'messagingSenderId', 'appId'];
-for (const key of requiredKeys) {
-  if (!firebaseConfig[key]) {
-    throw new Error(`Missing required Firebase config: ${key}`);
-  }
+try {
+  const firebaseConfig = SecureConfig.getFirebaseConfig();
+  app = initializeApp(firebaseConfig);
+  storage = getStorage(app);
+  db = getFirestore(app);
+  
+  Logger.info('Firebase initialized successfully with secure configuration');
+} catch (error) {
+  Logger.error('Failed to initialize Firebase with secure configuration:', error);
+  throw new Error('Firebase initialization failed. Please check your environment configuration.');
 }
-
-const app = initializeApp(firebaseConfig);
-const storage = getStorage(app);
-const db = getFirestore(app);
 
 class FirebaseService {
   constructor() {
