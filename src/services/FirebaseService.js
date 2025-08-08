@@ -1,12 +1,13 @@
-// src/services/FirebaseService.js - PRODUCTION READY VERSION WITH CRITICAL FIXES
+// src/services/FirebaseService.js - FIXED: Prevents multiple image loads
 import { initializeApp } from 'firebase/app';
 import { getStorage, ref, listAll, getDownloadURL, getMetadata } from 'firebase/storage';
+import { getFirestore, doc, writeBatch } from 'firebase/firestore';
 import * as FileSystem from 'expo-file-system';
-import { Image } from 'react-native';
 import Constants from 'expo-constants';
 import Logger from '../utils/Logger';
+import SentryService from './SentryService';
 
-// 🔒 SECURITY FIX: Secure Firebase configuration - NO hardcoded fallbacks
+// SIMPLE: Secure Firebase configuration
 const firebaseConfig = {
   apiKey: Constants.expoConfig?.extra?.firebaseApiKey,
   authDomain: Constants.expoConfig?.extra?.firebaseAuthDomain,
@@ -16,742 +17,171 @@ const firebaseConfig = {
   appId: Constants.expoConfig?.extra?.firebaseAppId
 };
 
-// 🔒 SECURITY FIX: Validate ALL required configuration keys
+// SIMPLE: Validate configuration
 const requiredKeys = ['apiKey', 'authDomain', 'projectId', 'storageBucket', 'messagingSenderId', 'appId'];
 for (const key of requiredKeys) {
   if (!firebaseConfig[key]) {
-    throw new Error(`Missing required Firebase config: ${key}. Check your app.config.js and environment variables.`);
+    throw new Error(`Missing required Firebase config: ${key}`);
   }
 }
 
-// Initialize Firebase
 const app = initializeApp(firebaseConfig);
 const storage = getStorage(app);
+const db = getFirestore(app);
 
 class FirebaseService {
   constructor() {
-    // Memory cache for frequently accessed data
+    // 🔧 UPDATED: Permanent caching structure (no time-based expiration)
     this.albumsCache = null;
     this.albumsCacheTime = null;
-    this.imageCache = new Map(); // Cache for image URLs
+    this.imageCache = new Map(); // Cache for image metadata
+    this.imageListCache = new Map(); // Cache for image lists by album
     
-    // Cache settings for 500MB limit
-    this.CACHE_DURATION = 5 * 60 * 1000; // 5 minutes for albums
-    this.IMAGE_CACHE_DURATION = 24 * 60 * 60 * 1000; // 24 hours for images
-    this.MAX_CACHE_SIZE = 100; // Maximum cached images in memory
-    this.MAX_CACHE_SIZE_MB = 500; // 500MB cache limit
+    // 🔧 UPDATED: No time-based cache expiration
+    this.CACHE_DIR = `${FileSystem.cacheDirectory}images/`;
     
-    // Use app's private cache directory (not accessible by other apps)
-    this.CACHE_DIR = `${FileSystem.cacheDirectory}private_images/`;
-    this.METADATA_FILE = `${FileSystem.cacheDirectory}image_metadata.json`;
+    // 🔧 FIX: Add URL cache file for persistence
+    this.URL_CACHE_FILE = `${FileSystem.cacheDirectory}firebase_urls.json`;
     
-    // 🔧 FIX: Prevent race conditions with better tracking
-    this.cachingOperations = new Map(); // Track ongoing caching operations with promises
-    this.activeRequests = new Map(); // Prevent duplicate network requests
-    this.cleanupInProgress = false; // Prevent multiple cleanup operations
-    this.corruptedCacheFiles = new Set(); // Track corrupted files for recovery
-    this.isMounted = true; // Track service lifecycle
+    // 🔧 NEW: Data usage tracking
+    this.DATA_USAGE_FILE = `${FileSystem.cacheDirectory}data_usage.json`;
+    this.PERFORMANCE_FILE = `${FileSystem.cacheDirectory}performance_stats.json`;
     
-    // Initialize cache directory
+    // 🔧 NEW: Data usage tracking variables
+    this.dataUsage = {
+      totalDataFetched: 0,
+      firebaseDataFetched: 0,
+      cacheDataFetched: 0,
+      lastReset: Date.now()
+    };
+    
+    // 🔧 NEW: Performance tracking variables
+    this.performanceStats = {
+      totalRequests: 0,
+      cacheHits: 0,
+      cacheMisses: 0,
+      responseTimes: [],
+      lastReset: Date.now()
+    };
+    
+    // 🔧 NEW: Cache size management (500MB limit)
+    this.MAX_CACHE_SIZE_BYTES = 500 * 1024 * 1024; // 500MB in bytes
+    this.cacheOrder = []; // Track cache order for LRU (Least Recently Used)
+    this.cacheMetadata = new Map(); // Track file sizes and timestamps
+    
+    // 🔧 NEW: Liked images functionality
+    this.LIKED_CACHE_DIR = `${FileSystem.cacheDirectory}liked_images/`;
+    this.LIKED_CACHE_SIZE_LIMIT = 100 * 1024 * 1024; // 100MB for liked images
+    this.LIKES_FILE = `${FileSystem.cacheDirectory}user_likes.json`;
+    this.pendingLikes = new Map();
+    this.lastSyncTime = Date.now();
+    this.syncInterval = 12 * 60 * 60 * 1000; // 12 hours
+    
+    // FIXED: Better request deduplication
+    this.activeRequests = new Map();
+    this.isMounted = true;
+    
     this.initializeCacheDirectory();
+    this.startPeriodicSync();
   }
 
-  // 🔧 FIX: Initialize private cache directory with better error handling
+  // 🔧 FIXED: Initialize cache with data tracking
   async initializeCacheDirectory() {
     try {
       const dirInfo = await FileSystem.getInfoAsync(this.CACHE_DIR);
       if (!dirInfo.exists) {
         await FileSystem.makeDirectoryAsync(this.CACHE_DIR, { intermediates: true });
-        if (__DEV__) {
-          Logger.info('Private cache directory created');
-        }
       }
       
-      // Clean old cache on startup (delayed to avoid blocking initialization)
-      setTimeout(() => this.cleanOldCache(), 2000);
+      // 🔧 NEW: Initialize liked images cache directory
+      const likedDirInfo = await FileSystem.getInfoAsync(this.LIKED_CACHE_DIR);
+      if (!likedDirInfo.exists) {
+        await FileSystem.makeDirectoryAsync(this.LIKED_CACHE_DIR, { intermediates: true });
+      }
       
-      // Auto-recovery for corrupted cache (run once per app session)
-      setTimeout(() => this.recoverCorruptedCache(), 5000);
+      // 🔧 FIX: Load cached URLs from disk on startup
+      await this.loadCachedUrls();
       
+      // 🔧 NEW: Load data usage and performance stats
+      await this.loadDataUsageStats();
+      await this.loadPerformanceStats();
+      
+      // 🔧 NEW: Load liked images data
+      await this.loadLikedImages();
     } catch (error) {
       Logger.error('Error creating cache directory', error);
-      // Don't throw - app should still work without cache
-    }
-  }
-
-  // Get all albums with caching and better error handling
-  async getAlbums(forceRefresh = false) {
-    if (!this.isMounted) {
-      throw new Error('FirebaseService has been disposed');
-    }
-
-    try {
-      // Check if we have valid cached data
-      if (!forceRefresh && this.albumsCache && this.albumsCacheTime) {
-        const now = Date.now();
-        if (now - this.albumsCacheTime < this.CACHE_DURATION) {
-          if (__DEV__) {
-            Logger.debug('Using cached albums data');
-          }
-          return this.albumsCache;
-        }
-      }
-
-      if (__DEV__) {
-        Logger.info('Fetching fresh albums data from Firebase');
-      }
-      
-      const storageRef = ref(storage);
-      const result = await listAll(storageRef);
-      
-      // Process folders in batches for better performance
-      const BATCH_SIZE = 3;
-      const albums = [];
-      
-      for (let i = 0; i < result.prefixes.length; i += BATCH_SIZE) {
-        // Check if service is still mounted
-        if (!this.isMounted) {
-          throw new Error('Operation cancelled - service disposed');
-        }
-
-        const batch = result.prefixes.slice(i, i + BATCH_SIZE);
-        const batchResults = await Promise.all(
-          batch.map(async (folderRef, batchIndex) => {
-            try {
-              const folderName = folderRef.name;
-              const folderId = i + batchIndex + 1;
-              
-              // Get folder contents
-              const folderContents = await listAll(folderRef);
-              const imageCount = folderContents.items.length;
-              
-              // Get thumbnail (first image) for preview
-              let thumbnail = null;
-              if (folderContents.items.length > 0) {
-                thumbnail = await this.getOptimizedImageUrl(folderContents.items[0], 'thumbnail');
-              }
-              
-              if (__DEV__) {
-                Logger.debug(`Processed folder: ${folderName} (${imageCount} images)`);
-              }
-              
-              return {
-                id: folderId,
-                name: folderName,
-                count: imageCount,
-                color: this.getColorForFolder(folderName),
-                date: new Date().toISOString().split('T')[0],
-                description: this.getDescriptionForFolder(folderName, imageCount),
-                firebasePath: folderRef.fullPath,
-                folderName: folderName,
-                thumbnail: thumbnail,
-                isLoaded: true
-              };
-            } catch (error) {
-              Logger.error(`Error processing folder ${folderRef.name}`, error);
-              return null;
-            }
-          })
-        );
-        
-        albums.push(...batchResults.filter(album => album !== null));
-      }
-      
-      // Sort and cache the results
-      const sortedAlbums = albums.sort((a, b) => a.name.localeCompare(b.name));
-      
-      // Update cache only if service is still mounted
-      if (this.isMounted) {
-        this.albumsCache = sortedAlbums;
-        this.albumsCacheTime = Date.now();
-      }
-      
-      Logger.info(`Successfully loaded ${sortedAlbums.length} albums`);
-      return sortedAlbums;
-      
-    } catch (error) {
-      Logger.error('Error fetching albums', error);
-      
-      // Return cached data if available, even if expired
-      if (this.albumsCache) {
-        Logger.warn('Using expired cache due to error');
-        return this.albumsCache;
-      }
-      
-      throw new Error('Failed to load albums from Firebase Storage');
-    }
-  }
-
-  // 🔧 FIX: Get images with proper error handling, race condition prevention, and request deduplication
-  async getAlbumImages(albumId, options = {}) {
-    if (!this.isMounted) {
-      throw new Error('FirebaseService has been disposed');
-    }
-
-    const { 
-      quality = 'medium',
-      enableOfflineCache = true,
-      limit = null
-    } = options;
-    
-    const requestKey = `album_${albumId}_${quality}_${limit}`;
-    
-    // 🔧 FIX: Prevent duplicate requests with better promise management
-    if (this.activeRequests.has(requestKey)) {
-      if (__DEV__) {
-        Logger.debug(`Request already in progress for album ${albumId}`);
-      }
-      return this.activeRequests.get(requestKey);
-    }
-    
-    const requestPromise = this._getAlbumImagesInternal(albumId, options)
-      .finally(() => {
-        // Always clean up the request tracking
-        this.activeRequests.delete(requestKey);
+      SentryService.captureException(error, {
+        tags: { component: 'FirebaseService', method: 'initializeCacheDirectory' }
       });
-    
-    this.activeRequests.set(requestKey, requestPromise);
-    return requestPromise;
-  }
-
-  async _getAlbumImagesInternal(albumId, options = {}) {
-    const { 
-      quality = 'medium',
-      enableOfflineCache = true,
-      limit = null
-    } = options;
-    
-    Logger.info(`Getting images for album ${albumId} (quality: ${quality})`);
-    
-    try {
-      const numericAlbumId = parseInt(albumId);
-      
-      // Get album info
-      const albums = await this.getAlbums();
-      const album = albums.find(a => a.id === numericAlbumId);
-      
-      if (!album) {
-        throw new Error(`Album with ID ${albumId} not found`);
-      }
-      
-      if (__DEV__) {
-        Logger.debug(`Loading images from: ${album.folderName}`);
-      }
-      
-      const folderRef = ref(storage, album.firebasePath);
-      const result = await listAll(folderRef);
-      
-      // Limit items if specified
-      const items = limit ? result.items.slice(0, limit) : result.items;
-      
-      // Process images in batches
-      const BATCH_SIZE = 5;
-      const images = [];
-      
-      for (let i = 0; i < items.length; i += BATCH_SIZE) {
-        // Check if service is still mounted
-        if (!this.isMounted) {
-          throw new Error('Operation cancelled - service disposed');
-        }
-
-        const batch = items.slice(i, i + BATCH_SIZE);
-        const batchResults = await Promise.all(
-          batch.map(async (imageRef, batchIndex) => {
-            try {
-              // Check cache first
-              const cacheKey = `${album.id}_${imageRef.name}_${quality}`;
-              const cachedImage = await this.getCachedImage(cacheKey, enableOfflineCache);
-              
-              if (cachedImage) {
-                if (__DEV__) {
-                  Logger.debug(`Using cached image: ${imageRef.name}`);
-                }
-                return cachedImage;
-              }
-              
-              // Get optimized image URL
-              const optimizedUrl = await this.getOptimizedImageUrl(imageRef, quality);
-              const metadata = await getMetadata(imageRef);
-              
-              const imageData = {
-                id: `${album.id}_${imageRef.name}_${i + batchIndex}`,
-                uri: optimizedUrl,
-                albumId: numericAlbumId,
-                filename: imageRef.name,
-                size: metadata.size || 0,
-                timestamp: metadata.timeCreated || new Date().toISOString(),
-                contentType: metadata.contentType || 'image/jpeg',
-                quality: quality,
-                isSelected: false,
-                isLoaded: true,
-                width: null,
-                height: null,
-              };
-              
-              // 🔧 FIX: Cache image asynchronously to avoid blocking UI
-              if (enableOfflineCache && this.isMounted) {
-                this.cacheImageAsync(cacheKey, imageData, optimizedUrl);
-              }
-              
-              return imageData;
-              
-            } catch (error) {
-              Logger.error(`Error processing image ${imageRef.name}`, error);
-              return null;
-            }
-          })
-        );
-        
-        images.push(...batchResults.filter(img => img !== null));
-        
-        // Small delay between batches to prevent overwhelming the system
-        if (i + BATCH_SIZE < items.length) {
-          await new Promise(resolve => setTimeout(resolve, 50));
-        }
-      }
-      
-      const sortedImages = images.sort((a, b) => a.filename.localeCompare(b.filename));
-      
-      Logger.info(`Successfully loaded ${sortedImages.length} images from ${album.folderName}`);
-      return sortedImages;
-        
-    } catch (error) {
-      Logger.error('Error fetching album images', error);
-      throw new Error(`Failed to load images for album ${albumId}: ${error.message}`);
     }
   }
 
-  // 🔧 FIX: Async wrapper for caching to prevent blocking
-  async cacheImageAsync(cacheKey, imageData, imageUrl) {
+  // 🔧 UPDATED: Load cached URLs from disk (no time expiration)
+  async loadCachedUrls() {
     try {
-      // Use promise-based caching operation tracking to prevent race conditions
-      if (this.cachingOperations.has(cacheKey)) {
-        return this.cachingOperations.get(cacheKey);
-      }
-
-      const cachingPromise = this.cacheImage(cacheKey, imageData, imageUrl)
-        .finally(() => {
-          this.cachingOperations.delete(cacheKey);
-        });
-
-      this.cachingOperations.set(cacheKey, cachingPromise);
-      await cachingPromise;
-    } catch (error) {
-      Logger.warn(`Failed to cache image ${imageData.filename}`, error);
-      // Don't throw - caching failure shouldn't break the app
-    }
-  }
-
-  // Get optimized image URL based on quality setting
-  async getOptimizedImageUrl(imageRef, quality = 'medium') {
-    try {
-      const baseUrl = await getDownloadURL(imageRef);
-      
-      // For Firebase Storage, return the base URL
-      // You could add query parameters or use Firebase Extensions for optimization
-      switch (quality) {
-        case 'thumbnail':
-        case 'medium':
-        case 'full':
-        default:
-          return baseUrl;
-      }
-    } catch (error) {
-      Logger.error('Error getting optimized image URL', error);
-      throw error;
-    }
-  }
-
-  // 🔧 FIX: Cache image with race condition prevention and validation
-  async cacheImage(cacheKey, imageData, imageUrl) {
-    if (!this.isMounted) {
-      throw new Error('Service disposed');
-    }
-    
-    try {
-      // Create safe filename from cache key
-      const safeFilename = `${cacheKey.replace(/[^a-zA-Z0-9]/g, '_')}.jpg`;
-      const localPath = `${this.CACHE_DIR}${safeFilename}`;
-      
-      // 🔧 FIX: Check if file exists and validate integrity
-      const fileInfo = await FileSystem.getInfoAsync(localPath);
+      const fileInfo = await FileSystem.getInfoAsync(this.URL_CACHE_FILE);
       if (fileInfo.exists) {
-        const isValid = await this.validateCacheFile(localPath, imageData.size, imageData.contentType);
-        if (isValid) {
-          if (__DEV__) {
-            Logger.debug(`Image already cached and valid: ${safeFilename}`);
-          }
-          return localPath;
-        } else {
-          // Remove corrupted file
-          await FileSystem.deleteAsync(localPath);
-          this.corruptedCacheFiles.add(cacheKey);
-          Logger.warn(`Removed corrupted cache file: ${safeFilename}`);
-        }
-      }
-      
-      // Download and cache the image
-      if (__DEV__) {
-        Logger.debug(`Caching image: ${safeFilename}`);
-      }
-      
-      const downloadResult = await FileSystem.downloadAsync(imageUrl, localPath);
-      
-      if (downloadResult.status === 200) {
-        // 🔧 FIX: Validate downloaded file
-        const newFileInfo = await FileSystem.getInfoAsync(localPath);
-        if (newFileInfo.size < 1000) { // File too small, likely corrupted
-          await FileSystem.deleteAsync(localPath);
-          throw new Error('Downloaded file appears corrupted (too small)');
-        }
+        const urlData = await FileSystem.readAsStringAsync(this.URL_CACHE_FILE);
+        const cachedUrls = JSON.parse(urlData);
         
-        // Additional validation for images
-        const isValid = await this.validateCacheFile(localPath, imageData.size, imageData.contentType);
-        if (!isValid) {
-          await FileSystem.deleteAsync(localPath);
-          throw new Error('Downloaded file failed validation');
-        }
-        
-        // Update metadata
-        await this.updateCacheMetadata(cacheKey, {
-          ...imageData,
-          localPath: localPath,
-          cachedAt: Date.now(),
-          filename: safeFilename,
-          validated: true, // Mark as validated
-          fileSize: newFileInfo.size
-        });
-        
-        // Add to memory cache
-        if (this.isMounted) {
-          this.imageCache.set(cacheKey, {
-            ...imageData,
-            uri: localPath,
-            isCached: true
+        let loadedCount = 0;
+        // Load URLs into memory cache (no time-based expiration)
+        for (const [key, data] of Object.entries(cachedUrls)) {
+          this.imageCache.set(key, {
+            url: data.url,
+            metadata: data.metadata || {},
+            timestamp: data.timestamp
           });
+          loadedCount++;
+          
+          // Track cache order for LRU
+          if (!this.cacheOrder.includes(key)) {
+            this.cacheOrder.push(key);
+          }
         }
         
-        // Enforce cache size limits
-        await this.enforceCacheSizeLimit();
+        Logger.info(`Loaded ${loadedCount} cached URLs from disk (${this.imageCache.size} total in memory)`);
         
-        if (__DEV__) {
-          Logger.debug(`Successfully cached and validated: ${safeFilename}`);
-        }
-        return localPath;
+        // Track URL cache load
+        SentryService.trackEvent('url_cache_loaded', {
+          loadedCount,
+          totalInMemory: this.imageCache.size,
+          cacheFileSize: fileInfo.size
+        });
       } else {
-        throw new Error(`Download failed with status: ${downloadResult.status}`);
+        Logger.info('No URL cache file found, starting fresh');
       }
     } catch (error) {
-      Logger.error('Error caching image', error);
-      
-      // 🔧 FIX: Track failed cache attempts for recovery
-      this.corruptedCacheFiles.add(cacheKey);
-      
-      // Notify if too many cache failures
-      if (this.corruptedCacheFiles.size > 10) {
-        Logger.warn('Multiple cache failures detected, consider clearing cache');
-      }
-      
-      throw error; // Re-throw for upstream handling
+      Logger.warn('Error loading cached URLs', error);
+      // Don't throw - app should still work without cached URLs
     }
   }
 
-  // 🔧 IMPROVED: Better cache validation with image content validation
-  async validateCacheFile(filePath, expectedSize, contentType = 'image/jpeg') {
+  // 🔧 UPDATED: Save URLs to disk cache
+  async saveCachedUrls() {
     try {
-      const fileInfo = await FileSystem.getInfoAsync(filePath);
-      
-      // Basic validation checks
-      if (!fileInfo.exists) return false;
-      if (fileInfo.size < 1000) return false; // Too small
-      
-      // Size validation with tolerance (15% as per bug report)
-      if (expectedSize && Math.abs(fileInfo.size - expectedSize) > expectedSize * 0.15) {
-        return false;
+      const urlData = {};
+      for (const [key, data] of this.imageCache.entries()) {
+        urlData[key] = {
+          url: data.url,
+          metadata: data.metadata,
+          timestamp: data.timestamp
+        };
       }
       
-      // 🔧 NEW: Content validation for images
-      if (contentType && contentType.startsWith('image/')) {
-        try {
-          // Try to get image dimensions - will fail for corrupted images
-          const { width, height } = await Image.getSize(filePath);
-          if (!width || !height || width < 1 || height < 1) {
-            return false;
-          }
-        } catch (imageError) {
-          Logger.warn('Image validation failed:', imageError);
-          return false;
-        }
-      }
-      
-      return true;
+      await FileSystem.writeAsStringAsync(this.URL_CACHE_FILE, JSON.stringify(urlData));
+      Logger.debug(`Saved ${this.imageCache.size} URLs to disk cache`);
     } catch (error) {
-      Logger.error('Error validating cache file:', error);
-      return false;
+      Logger.warn('Error saving cached URLs', error);
     }
   }
 
-  // 🔧 NEW: Cache recovery method
-  async recoverCorruptedCache() {
-    if (this.cleanupInProgress || !this.isMounted) {
-      return; // Don't run recovery during cleanup or if disposed
-    }
-    
-    Logger.info('Starting cache recovery...');
-    
-    try {
-      const metadata = await this.getCacheMetadata();
-      let recoveredCount = 0;
-      let deletedCount = 0;
-      
-      for (const [key, data] of Object.entries(metadata)) {
-        if (!this.isMounted) break; // Stop if service disposed
-        
-        if (data.localPath) {
-          const isValid = await this.validateCacheFile(data.localPath, data.fileSize, data.contentType);
-          
-          if (!isValid) {
-            // Delete corrupted file and metadata
-            try {
-              await FileSystem.deleteAsync(data.localPath);
-              delete metadata[key];
-              this.imageCache.delete(key);
-              deletedCount++;
-            } catch (deleteError) {
-              Logger.error('Error deleting corrupted file', deleteError);
-            }
-          } else {
-            recoveredCount++;
-          }
-        }
-      }
-      
-      // Update metadata file
-      await this.updateMetadataFile(metadata);
-      
-      // Clear corrupted files tracking
-      this.corruptedCacheFiles.clear();
-      
-      Logger.info(`Cache recovery complete: ${recoveredCount} files recovered, ${deletedCount} corrupted files removed`);
-      
-      return { recovered: recoveredCount, deleted: deletedCount };
-      
-    } catch (error) {
-      Logger.error('Error during cache recovery', error);
-      return { recovered: 0, deleted: 0 };
-    }
-  }
-
-  // 🔧 FIX: Proper cache size enforcement with better error handling
-  async enforceCacheSizeLimit() {
-    if (this.cleanupInProgress || !this.isMounted) {
-      if (__DEV__) {
-        Logger.debug('Cache cleanup already in progress or service disposed');
-      }
-      return;
-    }
-    
-    this.cleanupInProgress = true;
-    
-    try {
-      const stats = await this.getCacheStats();
-      if (!stats || parseFloat(stats.totalSizeMB) <= this.MAX_CACHE_SIZE_MB) {
-        return; // Cache is within limits
-      }
-      
-      Logger.info(`Cache over limit: ${stats.totalSizeMB}MB > ${this.MAX_CACHE_SIZE_MB}MB`);
-      
-      const metadata = await this.getCacheMetadata();
-      const entries = Object.entries(metadata).sort((a, b) => a[1].cachedAt - b[1].cachedAt);
-      
-      let currentSize = parseFloat(stats.totalSizeMB);
-      const targetSize = this.MAX_CACHE_SIZE_MB * 0.8; // Clean to 80% of limit
-      let deletedCount = 0;
-      
-      for (const [key, data] of entries) {
-        if (currentSize <= targetSize || !this.isMounted) break;
-        
-        try {
-          const fileInfo = await FileSystem.getInfoAsync(data.localPath);
-          if (fileInfo.exists) {
-            await FileSystem.deleteAsync(data.localPath);
-            currentSize -= (fileInfo.size / (1024 * 1024));
-            delete metadata[key];
-            this.imageCache.delete(key);
-            deletedCount++;
-            if (__DEV__) {
-              Logger.debug(`Deleted cache: ${data.filename} (${(fileInfo.size / (1024 * 1024)).toFixed(2)}MB)`);
-            }
-          }
-        } catch (error) {
-          Logger.error('Error deleting cache file', error);
-        }
-      }
-      
-      // Update metadata file
-      await this.updateMetadataFile(metadata);
-      
-      Logger.info(`Cache cleanup complete. Deleted ${deletedCount} files. New size: ${currentSize.toFixed(2)}MB`);
-      
-    } catch (error) {
-      Logger.error('Error enforcing cache size limit', error);
-    } finally {
-      this.cleanupInProgress = false;
-    }
-  }
-
-  // Get cached image data with better error handling
-  async getCachedImage(cacheKey, enableOfflineCache = true) {
-    try {
-      // Check memory cache first
-      if (this.imageCache.has(cacheKey)) {
-        const cached = this.imageCache.get(cacheKey);
-        if (__DEV__) {
-          Logger.debug(`Found in memory cache: ${cacheKey}`);
-        }
-        return cached;
-      }
-      
-      if (!enableOfflineCache || !this.isMounted) return null;
-      
-      // Check file system cache
-      const metadata = await this.getCacheMetadata();
-      if (metadata[cacheKey]) {
-        const cachedData = metadata[cacheKey];
-        const fileInfo = await FileSystem.getInfoAsync(cachedData.localPath);
-        
-        if (fileInfo.exists) {
-          // Check if cache is still valid
-          const cacheAge = Date.now() - cachedData.cachedAt;
-          if (cacheAge < this.IMAGE_CACHE_DURATION) {
-            // Validate file integrity
-            const isValid = await this.validateCacheFile(cachedData.localPath, cachedData.fileSize, cachedData.contentType);
-            if (isValid) {
-              // Add to memory cache
-              if (this.isMounted) {
-                this.imageCache.set(cacheKey, {
-                  ...cachedData,
-                  uri: cachedData.localPath,
-                  isCached: true
-                });
-                
-                return this.imageCache.get(cacheKey);
-              }
-            } else {
-              // File corrupted, delete it
-              await FileSystem.deleteAsync(cachedData.localPath);
-              delete metadata[cacheKey];
-              await this.updateMetadataFile(metadata);
-              Logger.warn(`Removed corrupted cache file: ${cachedData.filename}`);
-            }
-          } else {
-            // Cache expired, delete file
-            await FileSystem.deleteAsync(cachedData.localPath);
-            delete metadata[cacheKey];
-            await this.updateMetadataFile(metadata);
-          }
-        }
-      }
-      
-      return null;
-    } catch (error) {
-      Logger.error('Error getting cached image', error);
-      return null;
-    }
-  }
-
-  // 🔧 FIX: Safer cache metadata management
-  async getCacheMetadata() {
-    try {
-      const fileInfo = await FileSystem.getInfoAsync(this.METADATA_FILE);
-      if (fileInfo.exists) {
-        const content = await FileSystem.readAsStringAsync(this.METADATA_FILE);
-        return JSON.parse(content);
-      }
-      return {};
-    } catch (error) {
-      Logger.error('Error reading cache metadata', error);
-      return {};
-    }
-  }
-
-  async updateCacheMetadata(key, data) {
-    try {
-      const metadata = await this.getCacheMetadata();
-      metadata[key] = data;
-      await this.updateMetadataFile(metadata);
-    } catch (error) {
-      Logger.error('Error updating cache metadata', error);
-    }
-  }
-
-  async updateMetadataFile(metadata) {
-    try {
-      await FileSystem.writeAsStringAsync(
-        this.METADATA_FILE, 
-        JSON.stringify(metadata, null, 2)
-      );
-    } catch (error) {
-      Logger.error('Error writing metadata file', error);
-    }
-  }
-
-  // Clean old cached files with better error handling
-  async cleanOldCache() {
-    if (this.cleanupInProgress || !this.isMounted) {
-      return;
-    }
-    
-    try {
-      const metadata = await this.getCacheMetadata();
-      const now = Date.now();
-      const keysToRemove = [];
-      
-      for (const [key, data] of Object.entries(metadata)) {
-        if (!this.isMounted) break; // Stop if service disposed
-        
-        const cacheAge = now - data.cachedAt;
-        if (cacheAge > this.IMAGE_CACHE_DURATION) {
-          keysToRemove.push(key);
-          
-          try {
-            await FileSystem.deleteAsync(data.localPath);
-            if (__DEV__) {
-              Logger.debug(`Deleted expired cache: ${data.filename}`);
-            }
-          } catch (deleteError) {
-            Logger.error('Error deleting cached file', deleteError);
-          }
-        }
-      }
-      
-      if (keysToRemove.length > 0) {
-        for (const key of keysToRemove) {
-          delete metadata[key];
-          this.imageCache.delete(key);
-        }
-        
-        await this.updateMetadataFile(metadata);
-        Logger.info(`Cleaned ${keysToRemove.length} expired cache entries`);
-      }
-      
-    } catch (error) {
-      Logger.error('Error cleaning old cache', error);
-    }
-  }
-
-  // Get cache statistics with error handling
-  async getCacheStats() {
+  // 🔧 NEW: Get current cache size in bytes
+  async getCurrentCacheSize() {
     try {
       const dirInfo = await FileSystem.getInfoAsync(this.CACHE_DIR);
       if (!dirInfo.exists) {
-        return {
-          totalFiles: 0,
-          totalSizeBytes: 0,
-          totalSizeMB: '0.00',
-          memoryCache: this.imageCache.size,
-          cacheEntries: 0
-        };
+        return 0;
       }
 
       const cacheDir = await FileSystem.readDirectoryAsync(this.CACHE_DIR);
@@ -762,389 +192,1395 @@ class FirebaseService {
           const filePath = `${this.CACHE_DIR}${file}`;
           const fileInfo = await FileSystem.getInfoAsync(filePath);
           totalSize += fileInfo.size || 0;
-        } catch (fileError) {
-          // Skip files that can't be read
-          Logger.warn(`Could not read file stats for: ${file}`, fileError);
+        } catch (error) {
+          continue;
         }
       }
       
-      const metadata = await this.getCacheMetadata();
+      return totalSize;
+    } catch (error) {
+      Logger.error('Error calculating cache size', error);
+      return 0;
+    }
+  }
+
+  // 🔧 NEW: LRU cache management - remove oldest files when limit exceeded
+  async enforceCacheSizeLimit() {
+    try {
+      const currentSize = await this.getCurrentCacheSize();
       
-      return {
-        totalFiles: cacheDir.length,
+      if (currentSize <= this.MAX_CACHE_SIZE_BYTES) {
+        return; // Within limit, no action needed
+      }
+      
+      Logger.info(`Cache size ${(currentSize / (1024 * 1024)).toFixed(2)}MB exceeds ${(this.MAX_CACHE_SIZE_BYTES / (1024 * 1024)).toFixed(2)}MB limit`);
+      
+      // Get all cached files with their sizes and timestamps
+      const cacheDir = await FileSystem.readDirectoryAsync(this.CACHE_DIR);
+      const fileInfos = [];
+      
+      for (const file of cacheDir) {
+        try {
+          const filePath = `${this.CACHE_DIR}${file}`;
+          const fileInfo = await FileSystem.getInfoAsync(filePath);
+          if (fileInfo.exists) {
+            fileInfos.push({
+              name: file,
+              path: filePath,
+              size: fileInfo.size || 0,
+              timestamp: fileInfo.modificationTime || 0
+            });
+          }
+        } catch (error) {
+          continue;
+        }
+      }
+      
+      // Sort by timestamp (oldest first) for LRU
+      fileInfos.sort((a, b) => a.timestamp - b.timestamp);
+      
+      let removedSize = 0;
+      let removedCount = 0;
+      
+      // Remove oldest files until we're under the limit
+      for (const fileInfo of fileInfos) {
+        if (currentSize - removedSize <= this.MAX_CACHE_SIZE_BYTES) {
+          break; // We're under the limit now
+        }
+        
+        try {
+          await FileSystem.deleteAsync(fileInfo.path);
+          removedSize += fileInfo.size;
+          removedCount++;
+          
+          // Also remove from URL cache if it exists
+          const cacheKey = fileInfo.name.replace('.jpg', '');
+          if (this.imageCache.has(cacheKey)) {
+            this.imageCache.delete(cacheKey);
+          }
+          
+          // Remove from cache order
+          const orderIndex = this.cacheOrder.indexOf(cacheKey);
+          if (orderIndex > -1) {
+            this.cacheOrder.splice(orderIndex, 1);
+          }
+          
+          Logger.debug(`Removed old cache file: ${fileInfo.name} (${(fileInfo.size / 1024).toFixed(2)}KB)`);
+        } catch (error) {
+          Logger.warn(`Failed to remove cache file: ${fileInfo.name}`, error);
+        }
+      }
+      
+      if (removedCount > 0) {
+        Logger.info(`LRU cleanup: Removed ${removedCount} files, freed ${(removedSize / (1024 * 1024)).toFixed(2)}MB`);
+        
+        // Save updated URL cache
+        await this.saveCachedUrls();
+      }
+      
+    } catch (error) {
+      Logger.error('Error enforcing cache size limit', error);
+    }
+  }
+
+  // 🔧 NEW: Load data usage stats from disk
+  async loadDataUsageStats() {
+    try {
+      const fileInfo = await FileSystem.getInfoAsync(this.DATA_USAGE_FILE);
+      if (fileInfo.exists) {
+        const data = await FileSystem.readAsStringAsync(this.DATA_USAGE_FILE);
+        const savedData = JSON.parse(data);
+        
+        // Only load if data is from today (reset daily)
+        const today = new Date().toDateString();
+        const savedDate = new Date(savedData.lastReset).toDateString();
+        
+        if (today === savedDate) {
+          this.dataUsage = { ...savedData };
+          Logger.info('Loaded data usage stats from disk');
+        } else {
+          Logger.info('Data usage stats expired, starting fresh');
+        }
+      }
+    } catch (error) {
+      Logger.warn('Error loading data usage stats', error);
+    }
+  }
+
+  // 🔧 NEW: Save data usage stats to disk
+  async saveDataUsageStats() {
+    try {
+      await FileSystem.writeAsStringAsync(this.DATA_USAGE_FILE, JSON.stringify(this.dataUsage));
+      Logger.debug('Saved data usage stats to disk');
+    } catch (error) {
+      Logger.warn('Error saving data usage stats', error);
+    }
+  }
+
+  // 🔧 NEW: Load performance stats from disk
+  async loadPerformanceStats() {
+    try {
+      const fileInfo = await FileSystem.getInfoAsync(this.PERFORMANCE_FILE);
+      if (fileInfo.exists) {
+        const data = await FileSystem.readAsStringAsync(this.PERFORMANCE_FILE);
+        const savedData = JSON.parse(data);
+        
+        // Only load if data is from today (reset daily)
+        const today = new Date().toDateString();
+        const savedDate = new Date(savedData.lastReset).toDateString();
+        
+        if (today === savedDate) {
+          this.performanceStats = { ...savedData };
+          Logger.info('Loaded performance stats from disk');
+        } else {
+          Logger.info('Performance stats expired, starting fresh');
+        }
+      }
+    } catch (error) {
+      Logger.warn('Error loading performance stats', error);
+    }
+  }
+
+  // 🔧 NEW: Save performance stats to disk
+  async savePerformanceStats() {
+    try {
+      await FileSystem.writeAsStringAsync(this.PERFORMANCE_FILE, JSON.stringify(this.performanceStats));
+      Logger.debug('Saved performance stats to disk');
+    } catch (error) {
+      Logger.warn('Error saving performance stats', error);
+    }
+  }
+
+  // 🔧 UPDATED: Prevent duplicate album requests (permanent cache)
+  async getAlbums(forceRefresh = false) {
+    if (!this.isMounted) {
+      return [];
+    }
+
+    const startTime = Date.now();
+    const transaction = SentryService.startTransaction('getAlbums', 'firebase');
+
+    // FIXED: Check for existing request
+    const requestKey = 'albums';
+    if (this.activeRequests.has(requestKey)) {
+      Logger.info('Albums request already in progress, waiting...');
+      return this.activeRequests.get(requestKey);
+    }
+
+    try {
+      // 🔧 UPDATED: Check cache first (no time expiration)
+      if (!forceRefresh && this.albumsCache) {
+        Logger.info('Returning cached albums');
+        SentryService.trackPerformance('albums_cache_hit', Date.now() - startTime);
+        return this.albumsCache;
+      }
+
+      Logger.info('Fetching albums from Firebase');
+      
+      // FIXED: Create and store the request promise
+      const albumsPromise = this._fetchAlbumsFromFirebase();
+      this.activeRequests.set(requestKey, albumsPromise);
+      
+      const albums = await albumsPromise;
+      
+      // FIXED: Cache the result and clear request
+      if (this.isMounted && Array.isArray(albums)) {
+        this.albumsCache = albums;
+        this.albumsCacheTime = Date.now();
+      }
+      
+      this.activeRequests.delete(requestKey);
+      
+      // Track performance
+      const duration = Date.now() - startTime;
+      SentryService.trackPerformance('albums_fetch_duration', duration);
+      SentryService.trackEvent('albums_fetched', {
+        count: albums.length,
+        forceRefresh,
+        duration,
+      });
+      
+      if (transaction) {
+        transaction.finish();
+      }
+      
+      return albums;
+      
+    } catch (error) {
+      this.activeRequests.delete(requestKey);
+      Logger.error('Error fetching albums', error);
+      
+      // Track error
+      SentryService.captureException(error, {
+        tags: { component: 'FirebaseService', method: 'getAlbums' },
+        extra: { forceRefresh, startTime }
+      });
+      
+      if (transaction) {
+        transaction.finish();
+      }
+      
+      return this.albumsCache || [];
+    }
+  }
+
+  // FIXED: Separate Firebase fetch logic
+  async _fetchAlbumsFromFirebase() {
+    const startTime = Date.now();
+    
+    try {
+      const storageRef = ref(storage);
+      const result = await listAll(storageRef);
+      
+      const prefixes = Array.isArray(result.prefixes) ? result.prefixes : [];
+      const albums = [];
+      
+      for (let i = 0; i < prefixes.length; i++) {
+        if (!this.isMounted) break;
+        
+        try {
+          const folderRef = prefixes[i];
+          if (!folderRef || !folderRef.name) continue;
+          
+          const folderContents = await listAll(folderRef);
+          const items = Array.isArray(folderContents.items) ? folderContents.items : [];
+          
+          // Get profile image for this album
+          let profileImage = null;
+          if (items.length > 0) {
+            try {
+              const firstItem = items[0];
+              const downloadURL = await getDownloadURL(firstItem);
+              profileImage = {
+                uri: downloadURL,
+                id: firstItem.name,
+                filename: firstItem.name,
+                firebasePath: firstItem.fullPath
+              };
+            } catch (error) {
+              Logger.warn(`Could not get profile image for album ${folderRef.name}`, error);
+            }
+          }
+
+          albums.push({
+            id: i + 1,
+            name: folderRef.name || 'Unknown Album',
+            count: items.length || 0,
+            color: this.getColorForFolder(folderRef.name),
+            date: new Date().toISOString().split('T')[0],
+            description: this.getDescriptionForFolder(folderRef.name, items.length),
+            firebasePath: folderRef.fullPath || '',
+            folderName: folderRef.name || '',
+            isLoaded: true,
+            profileImage: profileImage
+          });
+        } catch (error) {
+          Logger.error(`Error processing folder`, error);
+          SentryService.captureException(error, {
+            tags: { component: 'FirebaseService', method: '_fetchAlbumsFromFirebase' },
+            extra: { folderIndex: i }
+          });
+          continue;
+        }
+      }
+      
+      const duration = Date.now() - startTime;
+      SentryService.trackPerformance('firebase_albums_fetch', duration);
+      
+      return albums.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+    } catch (error) {
+      const duration = Date.now() - startTime;
+      SentryService.captureException(error, {
+        tags: { component: 'FirebaseService', method: '_fetchAlbumsFromFirebase' },
+        extra: { duration }
+      });
+      throw error;
+    }
+  }
+
+  // 🔧 UPDATED: Prevent duplicate image requests with permanent caching
+  async getAlbumImages(albumId, options = {}) {
+    if (!this.isMounted) {
+      return [];
+    }
+
+    const { quality = 'medium', enableOfflineCache = true, limit = null } = options;
+    const startTime = Date.now();
+    const transaction = SentryService.startTransaction('getAlbumImages', 'firebase');
+    
+    // FIXED: Create unique cache key for this specific request
+    const cacheKey = `images_${albumId}`;
+    const requestKey = `${cacheKey}_${quality}_${limit || 'all'}`;
+    
+    // 🔧 UPDATED: Check if we already have cached images for this album (no time expiration)
+    if (this.imageListCache.has(cacheKey)) {
+      const cachedData = this.imageListCache.get(cacheKey);
+      Logger.info(`Returning cached images for album ${albumId}`);
+      const images = cachedData.images;
+      const result = limit ? images.slice(0, limit) : images;
+      
+      SentryService.trackPerformance('images_cache_hit', Date.now() - startTime);
+      return result;
+    }
+    
+    // FIXED: Check for active request
+    if (this.activeRequests.has(requestKey)) {
+      Logger.info(`Images request for album ${albumId} already in progress`);
+      return this.activeRequests.get(requestKey);
+    }
+
+    try {
+      // FIXED: Create and store the request promise
+      const imagesPromise = this._fetchImagesFromFirebase(albumId, options);
+      this.activeRequests.set(requestKey, imagesPromise);
+      
+      const images = await imagesPromise;
+      
+      // FIXED: Cache the full image list
+      if (this.isMounted && Array.isArray(images)) {
+        this.imageListCache.set(cacheKey, {
+          images: images,
+          timestamp: Date.now()
+        });
+      }
+      
+      this.activeRequests.delete(requestKey);
+      
+      // Track performance
+      const duration = Date.now() - startTime;
+      SentryService.trackPerformance('images_fetch_duration', duration);
+      SentryService.trackEvent('images_fetched', {
+        albumId,
+        count: images.length,
+        quality,
+        duration,
+      });
+      
+      if (transaction) {
+        transaction.finish();
+      }
+      
+      return images;
+      
+    } catch (error) {
+      this.activeRequests.delete(requestKey);
+      Logger.error('Error fetching album images', error);
+      
+      // Track error
+      SentryService.captureException(error, {
+        tags: { component: 'FirebaseService', method: 'getAlbumImages' },
+        extra: { albumId, quality, limit, startTime }
+      });
+      
+      if (transaction) {
+        transaction.finish();
+      }
+      
+      // FIXED: Return cached images if available, even if stale
+      if (this.imageListCache.has(cacheKey)) {
+        const cachedData = this.imageListCache.get(cacheKey);
+        Logger.info(`Returning stale cached images for album ${albumId} due to error`);
+        const images = cachedData.images;
+        return limit ? images.slice(0, limit) : images;
+      }
+      
+      return [];
+    }
+  }
+
+  // FIXED: Separate image fetch logic - NO MORE QUALITY VARIATIONS
+  async _fetchImagesFromFirebase(albumId, options) {
+    const { limit = null } = options;
+    const numericAlbumId = parseInt(albumId) || 0;
+    const startTime = Date.now();
+    
+    try {
+      // Get album info from cache first
+      const albums = this.albumsCache || await this.getAlbums();
+      const safeAlbums = Array.isArray(albums) ? albums : [];
+      const album = safeAlbums.find(a => a && a.id === numericAlbumId);
+      
+      if (!album || !album.firebasePath) {
+        Logger.warn(`Album ${albumId} not found`);
+        return [];
+      }
+      
+      Logger.info(`Loading images from: ${album.folderName}`);
+      
+      const folderRef = ref(storage, album.firebasePath);
+      const result = await listAll(folderRef);
+      
+      const items = Array.isArray(result.items) ? result.items : [];
+      const limitedItems = limit ? items.slice(0, limit) : items;
+      
+      const images = [];
+      
+      for (let i = 0; i < limitedItems.length; i++) {
+        if (!this.isMounted) break;
+        
+        try {
+          const imageRef = limitedItems[i];
+          if (!imageRef || !imageRef.name) continue;
+          
+          // 🔧 FIXED: Check if we already have this image's URL cached (memory or disk)
+          const imageCacheKey = `${album.firebasePath}/${imageRef.name}`;
+          let imageUrl;
+          let metadata = {};
+          
+          if (this.imageCache.has(imageCacheKey)) {
+            const cachedImage = this.imageCache.get(imageCacheKey);
+            imageUrl = cachedImage.url;
+            metadata = cachedImage.metadata;
+            Logger.debug(`Using cached URL for: ${imageRef.name}`);
+            
+            // 🔧 NEW: Update cache order for LRU (move to end)
+            if (this.cacheOrder.includes(imageCacheKey)) {
+              const index = this.cacheOrder.indexOf(imageCacheKey);
+              this.cacheOrder.splice(index, 1);
+              this.cacheOrder.push(imageCacheKey);
+            }
+            
+            // 🔧 NEW: Track cache hit performance
+            this.trackPerformanceMetrics(true, 0); // Cache hit has 0 response time
+            
+            // Track cache hit
+            SentryService.trackEvent('url_cache_hit', {
+              filename: imageRef.name,
+              albumId: albumId
+            });
+          } else {
+            // 🔧 FIXED: Only fetch if not cached
+            const imageStartTime = Date.now();
+            imageUrl = await getDownloadURL(imageRef);
+            metadata = await getMetadata(imageRef).catch(() => ({}));
+            
+            // Track image load performance
+            const imageDuration = Date.now() - imageStartTime;
+            SentryService.trackImageLoad(imageUrl, imageDuration, true);
+            
+            // 🔧 NEW: Track cache miss performance and data usage
+            this.trackPerformanceMetrics(false, imageDuration);
+            this.trackDataUsage(metadata.size || 0, 'firebase');
+            
+            // 🔧 UPDATED: Cache the image URL and metadata (both memory and disk)
+            const cacheData = {
+              url: imageUrl,
+              metadata: metadata,
+              timestamp: Date.now()
+            };
+            this.imageCache.set(imageCacheKey, cacheData);
+            
+            // 🔧 NEW: Update cache order for LRU
+            if (!this.cacheOrder.includes(imageCacheKey)) {
+              this.cacheOrder.push(imageCacheKey);
+            } else {
+              // Move to end (most recently used)
+              const index = this.cacheOrder.indexOf(imageCacheKey);
+              this.cacheOrder.splice(index, 1);
+              this.cacheOrder.push(imageCacheKey);
+            }
+            
+            // 🔧 FIXED: Save to disk cache asynchronously (don't block the flow)
+            this.saveCachedUrls().catch(error => 
+              Logger.warn('Failed to save URL to disk cache', error)
+            );
+            
+            Logger.debug(`Fetched and cached URL for: ${imageRef.name}`);
+            
+            // Track cache miss
+            SentryService.trackEvent('url_cache_miss', {
+              filename: imageRef.name,
+              albumId: albumId,
+              duration: imageDuration
+            });
+          }
+          
+          images.push({
+            id: `${album.id}_${imageRef.name}_${i}`,
+            uri: imageUrl || '',
+            albumId: numericAlbumId,
+            filename: imageRef.name || 'untitled',
+            size: metadata.size || 0,
+            timestamp: metadata.timeCreated || new Date().toISOString(),
+            contentType: metadata.contentType || 'image/jpeg',
+            isSelected: false,
+            isLoaded: true,
+            width: null,
+            height: null,
+          });
+          
+        } catch (error) {
+          Logger.error(`Error processing image`, error);
+          SentryService.captureException(error, {
+            tags: { component: 'FirebaseService', method: '_fetchImagesFromFirebase' },
+            extra: { albumId, imageIndex: i }
+          });
+          continue;
+        }
+      }
+      
+      const duration = Date.now() - startTime;
+      SentryService.trackPerformance('firebase_images_fetch', duration);
+      
+      return images.sort((a, b) => (a.filename || '').localeCompare(b.filename || ''));
+    } catch (error) {
+      const duration = Date.now() - startTime;
+      SentryService.captureException(error, {
+        tags: { component: 'FirebaseService', method: '_fetchImagesFromFirebase' },
+        extra: { albumId, duration }
+      });
+      throw error;
+    }
+  }
+
+  // 🔧 UPDATED: Cache image locally with 500MB limit enforcement
+  async cacheImage(cacheKey, imageData, imageUrl) {
+    if (!this.isMounted || !cacheKey || !imageData || !imageUrl) {
+      return null;
+    }
+    
+    const startTime = Date.now();
+    
+    try {
+      const safeFilename = `${cacheKey.replace(/[^a-zA-Z0-9]/g, '_')}.jpg`;
+      const localPath = `${this.CACHE_DIR}${safeFilename}`;
+      
+      // FIXED: Check if file already exists locally
+      const fileInfo = await FileSystem.getInfoAsync(localPath);
+      if (fileInfo.exists) {
+        Logger.info(`Image already cached locally: ${safeFilename}`);
+        return localPath;
+      }
+      
+      // 🔧 NEW: Check cache size before downloading
+      const currentSize = await this.getCurrentCacheSize();
+      const estimatedSize = parseInt(imageData.size || 0);
+      
+      if (currentSize + estimatedSize > this.MAX_CACHE_SIZE_BYTES) {
+        Logger.info(`Cache would exceed ${(this.MAX_CACHE_SIZE_BYTES / (1024 * 1024)).toFixed(2)}MB limit, enforcing LRU cleanup`);
+        await this.enforceCacheSizeLimit();
+      }
+      
+      const downloadResult = await FileSystem.downloadAsync(imageUrl, localPath);
+      
+      if (downloadResult.status === 200) {
+        Logger.info(`Image cached locally: ${safeFilename}`);
+        
+        const duration = Date.now() - startTime;
+        const downloadedSize = parseInt(downloadResult.headers?.['content-length'] || 0);
+        
+        // 🔧 NEW: Track data usage for downloaded image
+        this.trackDataUsage(downloadedSize, 'firebase');
+        
+        // 🔧 NEW: Update cache order (move to end for LRU)
+        if (!this.cacheOrder.includes(cacheKey)) {
+          this.cacheOrder.push(cacheKey);
+        } else {
+          // Move to end (most recently used)
+          const index = this.cacheOrder.indexOf(cacheKey);
+          this.cacheOrder.splice(index, 1);
+          this.cacheOrder.push(cacheKey);
+        }
+        
+        // 🔧 NEW: Store file metadata
+        this.cacheMetadata.set(cacheKey, {
+          size: downloadedSize,
+          timestamp: Date.now(),
+          filename: safeFilename
+        });
+        
+        SentryService.trackPerformance('image_cache_download', duration);
+        SentryService.trackEvent('image_cached', {
+          filename: safeFilename,
+          size: downloadedSize,
+          duration,
+        });
+        
+        return localPath;
+      }
+      
+      return null;
+    } catch (error) {
+      Logger.error('Error caching image', error);
+      SentryService.captureException(error, {
+        tags: { component: 'FirebaseService', method: 'cacheImage' },
+        extra: { cacheKey, imageUrl, startTime }
+      });
+      return null;
+    }
+  }
+
+  // 🔧 FIXED: Enhanced cache stats with URL cache info
+  async getCacheStats() {
+    try {
+      const dirInfo = await FileSystem.getInfoAsync(this.CACHE_DIR);
+      if (!dirInfo.exists) {
+        return {
+          totalFiles: 0,
+          totalSizeBytes: 0,
+          totalSizeMB: '0.00',
+          memoryCache: {
+            albums: this.albumsCache ? 1 : 0,
+            images: this.imageCache.size,
+            imageLists: this.imageListCache.size
+          },
+          urlCache: {
+            cachedUrls: this.imageCache.size,
+            urlCacheFile: await this.getUrlCacheFileInfo()
+          }
+        };
+      }
+
+      const cacheDir = await FileSystem.readDirectoryAsync(this.CACHE_DIR);
+      const files = Array.isArray(cacheDir) ? cacheDir : [];
+      let totalSize = 0;
+      
+      for (const file of files) {
+        try {
+          const filePath = `${this.CACHE_DIR}${file}`;
+          const fileInfo = await FileSystem.getInfoAsync(filePath);
+          totalSize += fileInfo.size || 0;
+        } catch (error) {
+          continue;
+        }
+      }
+      
+      const stats = {
+        totalFiles: files.length,
         totalSizeBytes: totalSize,
         totalSizeMB: (totalSize / (1024 * 1024)).toFixed(2),
-        memoryCache: this.imageCache.size,
-        cacheEntries: Object.keys(metadata).length
+        memoryCache: {
+          albums: this.albumsCache ? 1 : 0,
+          images: this.imageCache.size,
+          imageLists: this.imageListCache.size
+        },
+        urlCache: {
+          cachedUrls: this.imageCache.size,
+          urlCacheFile: await this.getUrlCacheFileInfo()
+        }
       };
+      
+      // Track cache stats
+      SentryService.trackEvent('cache_stats_retrieved', {
+        totalFiles: stats.totalFiles,
+        totalSizeMB: stats.totalSizeMB,
+        memoryCacheSize: stats.memoryCache.images + stats.memoryCache.imageLists,
+        urlCacheSize: stats.urlCache.cachedUrls,
+      });
+      
+      return stats;
     } catch (error) {
       Logger.error('Error getting cache stats', error);
+      SentryService.captureException(error, {
+        tags: { component: 'FirebaseService', method: 'getCacheStats' }
+      });
       return {
         totalFiles: 0,
         totalSizeBytes: 0,
         totalSizeMB: '0.00',
-        memoryCache: 0,
-        cacheEntries: 0
+        memoryCache: {
+          albums: 0,
+          images: 0,
+          imageLists: 0
+        },
+        urlCache: {
+          cachedUrls: 0,
+          urlCacheFile: null
+        }
       };
     }
   }
 
-  // Clear all cache with proper cleanup
-  async clearCache() {
+  // 🔧 NEW: Get URL cache file info
+  async getUrlCacheFileInfo() {
     try {
-      Logger.info('Clearing all cache...');
-      
-      // Clear memory cache
-      this.imageCache.clear();
-      this.albumsCache = null;
-      this.albumsCacheTime = null;
-      this.corruptedCacheFiles.clear();
-      this.activeRequests.clear();
-      this.cachingOperations.clear();
-      
-      // Delete cache directory and metadata
-      await FileSystem.deleteAsync(this.CACHE_DIR, { idempotent: true });
-      await FileSystem.deleteAsync(this.METADATA_FILE, { idempotent: true });
-      
-      // Recreate cache directory
-      if (this.isMounted) {
-        await this.initializeCacheDirectory();
+      const fileInfo = await FileSystem.getInfoAsync(this.URL_CACHE_FILE);
+      if (fileInfo.exists) {
+        return {
+          exists: true,
+          size: fileInfo.size,
+          sizeKB: (fileInfo.size / 1024).toFixed(2)
+        };
       }
-      
-      Logger.info('Cache cleared successfully');
+      return { exists: false, size: 0, sizeKB: '0.00' };
     } catch (error) {
-      Logger.error('Error clearing cache', error);
-      throw error;
+      return { exists: false, size: 0, sizeKB: '0.00' };
     }
   }
 
-  // Preload images for better performance with error handling
-  async preloadImages(albumId, count = 10) {
-    if (!this.isMounted) {
-      return;
-    }
-
-    try {
-      if (__DEV__) {
-        Logger.debug(`Preloading ${count} images for album ${albumId}`);
-      }
-      
-      const images = await this.getAlbumImages(albumId, { 
-        quality: 'thumbnail', 
-        limit: count,
-        enableOfflineCache: true 
-      });
-      
-      // Preload images using Expo Image
-      const preloadPromises = images.map(image => 
-        Image.prefetch(image.uri).catch(error => 
-          Logger.warn(`Failed to preload ${image.filename}`, error)
-        )
-      );
-      
-      await Promise.allSettled(preloadPromises);
-      Logger.info(`Preloaded ${images.length} images`);
-      
-    } catch (error) {
-      Logger.error('Error preloading images', error);
-      // Don't throw - preloading failure shouldn't break the app
-    }
-  }
-
-  // Helper methods for album colors and descriptions
-  getColorForFolder(folderName) {
-    const specificColors = {
-      'Birthday Party': '#FF6B6B',
-      'Wedding Ceremony': '#4ECDC4', 
-      'Summer Vacation': '#45B7D1',
-      'Family Reunion': '#96CEB4',
-      'Work Events': '#FECA57',
-      'Friends Hangout': '#FF9FF3',
-    };
+  // 🔧 NEW: Track data usage
+  trackDataUsage(bytes, source = 'firebase') {
+    if (!this.isMounted) return;
     
-    if (specificColors[folderName]) {
-      return specificColors[folderName];
+    this.dataUsage.totalDataFetched += bytes;
+    
+    if (source === 'firebase') {
+      this.dataUsage.firebaseDataFetched += bytes;
+    } else if (source === 'cache') {
+      this.dataUsage.cacheDataFetched += bytes;
     }
     
-    return this.generateColorFromString(folderName);
+    // Log for debugging
+    Logger.debug(`Data usage tracked: ${bytes} bytes from ${source}`);
+    
+    // Save to disk asynchronously
+    this.saveDataUsageStats().catch(error => 
+      Logger.warn('Failed to save data usage stats', error)
+    );
   }
 
-  generateColorFromString(str) {
-    const colors = [
-      '#FF6B6B', '#4ECDC4', '#45B7D1', '#96CEB4', 
-      '#FECA57', '#FF9FF3', '#6C5CE7', '#FD79A8',
-      '#55A3FF', '#26D0CE', '#A29BFE', '#FD79A8'
-    ];
+  // 🔧 NEW: Track performance metrics
+  trackPerformanceMetrics(isCacheHit, responseTime) {
+    if (!this.isMounted) return;
     
-    let hash = 0;
-    for (let i = 0; i < str.length; i++) {
-      hash = str.charCodeAt(i) + ((hash << 5) - hash);
+    this.performanceStats.totalRequests++;
+    
+    if (isCacheHit) {
+      this.performanceStats.cacheHits++;
+    } else {
+      this.performanceStats.cacheMisses++;
     }
     
-    const index = Math.abs(hash) % colors.length;
-    return colors[index];
-  }
-
-  getDescriptionForFolder(folderName, imageCount) {
-    const specificDescriptions = {
-      'Birthday Party': 'Amazing celebration with friends and family',
-      'Wedding Ceremony': 'Beautiful moments from the special day',
-      'Summer Vacation': 'Unforgettable memories from our trip', 
-      'Family Reunion': 'Quality time with loved ones',
-      'Work Events': 'Team building and professional moments',
-      'Friends Hangout': 'Good times with best friends',
-    };
+    // Keep only last 100 response times for average calculation
+    this.performanceStats.responseTimes.push(responseTime);
+    if (this.performanceStats.responseTimes.length > 100) {
+      this.performanceStats.responseTimes.shift();
+    }
     
-    return specificDescriptions[folderName] || `${imageCount} beautiful memories from ${folderName}`;
+    // Log for debugging
+    Logger.debug(`Performance tracked: ${isCacheHit ? 'HIT' : 'MISS'} in ${responseTime}ms`);
+    
+    // Save to disk asynchronously
+    this.savePerformanceStats().catch(error => 
+      Logger.warn('Failed to save performance stats', error)
+    );
   }
 
-  // 🔧 NEW: Get network request status
-  getNetworkStatus() {
+  // 🔧 NEW: Get data usage statistics
+  async getDataUsageStats() {
     return {
-      activeRequests: this.activeRequests.size,
-      cachingOperations: this.cachingOperations.size,
-      corruptedFiles: this.corruptedCacheFiles.size,
-      cleanupInProgress: this.cleanupInProgress,
-      isServiceMounted: this.isMounted
+      totalDataFetched: this.dataUsage.totalDataFetched,
+      firebaseDataFetched: this.dataUsage.firebaseDataFetched,
+      cacheDataFetched: this.dataUsage.cacheDataFetched,
+      lastReset: this.dataUsage.lastReset
     };
   }
 
-  // 🔧 NEW: Cancel all active requests (useful for cleanup)
-  cancelActiveRequests() {
-    this.activeRequests.clear();
-    this.cachingOperations.clear();
-    Logger.info('Cancelled all active network requests');
-  }
-
-  // 🔧 NEW: Health check method
-  async healthCheck() {
-    try {
-      const cacheStats = await this.getCacheStats();
-      const networkStatus = this.getNetworkStatus();
-      
-      return {
-        status: this.isMounted ? 'healthy' : 'disposed',
-        cache: cacheStats,
-        network: networkStatus,
-        timestamp: new Date().toISOString()
-      };
-    } catch (error) {
-      Logger.error('Firebase service health check failed', error);
-      return {
-        status: 'unhealthy',
-        error: error.message,
-        timestamp: new Date().toISOString()
-      };
-    }
-  }
-
-  // 🔧 NEW: Batch operations for better performance
-  async batchPreloadImages(albumIds, countPerAlbum = 5) {
-    if (!this.isMounted) {
-      return;
-    }
-
-    try {
-      Logger.info(`Batch preloading images for ${albumIds.length} albums`);
-      
-      const preloadPromises = albumIds.map(albumId => 
-        this.preloadImages(albumId, countPerAlbum).catch(error => {
-          Logger.warn(`Failed to preload album ${albumId}`, error);
-          return null;
-        })
-      );
-      
-      await Promise.allSettled(preloadPromises);
-      Logger.info('Batch preload completed');
-      
-    } catch (error) {
-      Logger.error('Error in batch preload', error);
-    }
-  }
-
-  // 🔧 NEW: Progressive image loading
-  async getProgressiveImages(albumId, options = {}) {
-    if (!this.isMounted) {
-      throw new Error('Service disposed');
-    }
-
-    const { enableOfflineCache = true } = options;
+  // 🔧 NEW: Get performance statistics
+  async getPerformanceStats() {
+    const averageResponseTime = this.performanceStats.responseTimes.length > 0
+      ? this.performanceStats.responseTimes.reduce((a, b) => a + b, 0) / this.performanceStats.responseTimes.length
+      : 0;
     
-    try {
-      // First, load thumbnails quickly
-      const thumbnails = await this.getAlbumImages(albumId, {
-        quality: 'thumbnail',
-        enableOfflineCache,
-        limit: 20
-      });
-      
-      // Then load medium quality in background
-      if (this.isMounted) {
-        setTimeout(() => {
-          if (this.isMounted) {
-            this.getAlbumImages(albumId, {
-              quality: 'medium',
-              enableOfflineCache,
-              limit: 50
-            }).catch(error => {
-              Logger.warn('Failed to preload medium quality images', error);
-            });
-          }
-        }, 1000);
-      }
-      
-      return thumbnails;
-      
-    } catch (error) {
-      Logger.error('Error in progressive image loading', error);
-      throw error;
-    }
+    return {
+      totalRequests: this.performanceStats.totalRequests,
+      cacheHits: this.performanceStats.cacheHits,
+      cacheMisses: this.performanceStats.cacheMisses,
+      averageResponseTime: averageResponseTime,
+      lastReset: this.performanceStats.lastReset
+    };
   }
 
-  // 🔧 NEW: Memory optimization - clear memory cache
-  clearMemoryCache() {
-    const sizeBefore = this.imageCache.size;
-    this.imageCache.clear();
-    this.albumsCache = null;
-    this.albumsCacheTime = null;
+  // 🔧 NEW: Reset all statistics
+  async resetAllStats() {
+    this.dataUsage = {
+      totalDataFetched: 0,
+      firebaseDataFetched: 0,
+      cacheDataFetched: 0,
+      lastReset: Date.now()
+    };
     
-    Logger.info(`Cleared memory cache: ${sizeBefore} items removed`);
+    this.performanceStats = {
+      totalRequests: 0,
+      cacheHits: 0,
+      cacheMisses: 0,
+      responseTimes: [],
+      lastReset: Date.now()
+    };
+    
+    // Save reset stats
+    await Promise.all([
+      this.saveDataUsageStats(),
+      this.savePerformanceStats()
+    ]);
+    
+    Logger.info('All statistics reset');
   }
 
-  // 🔧 NEW: Get cache corruption report
-  async getCacheCorruptionReport() {
+  // 🔧 NEW: Liked images functionality
+  async loadLikedImages() {
     try {
-      const metadata = await this.getCacheMetadata();
-      const corruptionReport = {
-        totalFiles: Object.keys(metadata).length,
-        corruptedFiles: [],
-        healthyFiles: 0,
-        totalCorrupted: 0
-      };
-      
-      for (const [key, data] of Object.entries(metadata)) {
-        if (!this.isMounted) break; // Stop if service disposed
+      const fileInfo = await FileSystem.getInfoAsync(this.LIKES_FILE);
+      if (fileInfo.exists) {
+        const data = await FileSystem.readAsStringAsync(this.LIKES_FILE);
+        const likes = JSON.parse(data);
         
-        if (data.localPath) {
-          const isValid = await this.validateCacheFile(data.localPath, data.fileSize, data.contentType);
-          if (!isValid) {
-            corruptionReport.corruptedFiles.push({
-              key,
-              filename: data.filename,
-              path: data.localPath,
-              cachedAt: new Date(data.cachedAt).toISOString()
-            });
-            corruptionReport.totalCorrupted++;
-          } else {
-            corruptionReport.healthyFiles++;
+        // Load liked images into memory
+        for (const [imageId, likeData] of Object.entries(likes)) {
+          this.pendingLikes.set(imageId, likeData);
+        }
+        
+        Logger.info(`Loaded ${this.pendingLikes.size} liked images from disk`);
+      }
+    } catch (error) {
+      Logger.warn('Error loading liked images', error);
+    }
+  }
+
+  // 🔧 NEW: Save like locally
+  async saveLike(imageId, imageData) {
+    try {
+      // Save like data locally
+      const likes = await this.loadLikes();
+      likes[imageId] = {
+        timestamp: Date.now(),
+        imageData: imageData,
+        albumId: imageData.albumId,
+        filename: imageData.filename
+      };
+      
+      // Save to local file
+      await FileSystem.writeAsStringAsync(this.LIKES_FILE, JSON.stringify(likes));
+      
+      // Add to pending sync queue
+      this.pendingLikes.set(imageId, likes[imageId]);
+      
+      // Cache liked image in separate cache
+      await this.cacheLikedImage(imageId, imageData);
+      
+      Logger.info(`Image ${imageId} liked and saved locally`);
+      return true;
+    } catch (error) {
+      Logger.error('Error saving like', error);
+      return false;
+    }
+  }
+
+  // 🔧 NEW: Remove like locally
+  async removeLike(imageId) {
+    try {
+      const likes = await this.loadLikes();
+      delete likes[imageId];
+      
+      // Save to local file
+      await FileSystem.writeAsStringAsync(this.LIKES_FILE, JSON.stringify(likes));
+      
+      // Remove from pending sync queue
+      this.pendingLikes.delete(imageId);
+      
+      // Remove from liked cache
+      await this.removeLikedImage(imageId);
+      
+      Logger.info(`Image ${imageId} unliked and removed locally`);
+      return true;
+    } catch (error) {
+      Logger.error('Error removing like', error);
+      return false;
+    }
+  }
+
+  // 🔧 NEW: Get all liked images
+  async getLikedImages() {
+    try {
+      const likes = await this.loadLikes();
+      const likedImages = [];
+      
+      for (const [imageId, likeData] of Object.entries(likes)) {
+        // Try to get from liked cache first
+        const likedImage = await this.getLikedImageFromCache(imageId);
+        
+        if (likedImage) {
+          likedImages.push({
+            id: imageId,
+            ...likeData.imageData,
+            likedAt: likeData.timestamp,
+            isLiked: true
+          });
+        } else {
+          // If not in liked cache, try to fetch from Firebase
+          const fetchedImage = await this.fetchAndCacheLikedImage(imageId, likeData);
+          if (fetchedImage) {
+            likedImages.push(fetchedImage);
           }
         }
       }
       
-      return corruptionReport;
+      return likedImages.sort((a, b) => b.likedAt - a.likedAt); // Most recent first
+    } catch (error) {
+      Logger.error('Error getting liked images', error);
+      return [];
+    }
+  }
+
+  // 🔧 NEW: Check if image is liked
+  async isImageLiked(imageId) {
+    const likes = await this.loadLikes();
+    return likes.hasOwnProperty(imageId);
+  }
+
+  // 🔧 NEW: Load likes from disk
+  async loadLikes() {
+    try {
+      const fileInfo = await FileSystem.getInfoAsync(this.LIKES_FILE);
+      if (fileInfo.exists) {
+        const data = await FileSystem.readAsStringAsync(this.LIKES_FILE);
+        return JSON.parse(data);
+      }
+      return {};
+    } catch (error) {
+      Logger.warn('Error loading likes', error);
+      return {};
+    }
+  }
+
+  // 🔧 NEW: Cache liked image in separate cache
+  async cacheLikedImage(imageId, imageData) {
+    try {
+      const safeFilename = `${imageId.replace(/[^a-zA-Z0-9]/g, '_')}.jpg`;
+      const localPath = `${this.LIKED_CACHE_DIR}${safeFilename}`;
+      
+      // Check if already cached
+      const fileInfo = await FileSystem.getInfoAsync(localPath);
+      if (fileInfo.exists) {
+        return localPath;
+      }
+      
+      // Get image URL from main cache or Firebase
+      let imageUrl = null;
+      if (this.imageCache.has(imageId)) {
+        imageUrl = this.imageCache.get(imageId).url;
+      } else {
+        // Fetch from Firebase if not in main cache
+        const album = await this.getAlbumById(imageData.albumId);
+        if (album) {
+          const imageRef = ref(storage, `${album.firebasePath}/${imageData.filename}`);
+          imageUrl = await getDownloadURL(imageRef);
+        }
+      }
+      
+      if (imageUrl) {
+        // Check liked cache size before downloading
+        await this.enforceLikedCacheSizeLimit();
+        
+        // Download to liked cache
+        const downloadResult = await FileSystem.downloadAsync(imageUrl, localPath);
+        
+        if (downloadResult.status === 200) {
+          Logger.info(`Liked image cached: ${safeFilename}`);
+          return localPath;
+        }
+      }
+      
+      return null;
+    } catch (error) {
+      Logger.error('Error caching liked image', error);
+      return null;
+    }
+  }
+
+  // 🔧 NEW: Get liked image from cache
+  async getLikedImageFromCache(imageId) {
+    try {
+      const safeFilename = `${imageId.replace(/[^a-zA-Z0-9]/g, '_')}.jpg`;
+      const localPath = `${this.LIKED_CACHE_DIR}${safeFilename}`;
+      
+      const fileInfo = await FileSystem.getInfoAsync(localPath);
+      if (fileInfo.exists) {
+        return {
+          uri: localPath,
+          isCached: true
+        };
+      }
+      
+      return null;
+    } catch (error) {
+      Logger.error('Error getting liked image from cache', error);
+      return null;
+    }
+  }
+
+  // 🔧 NEW: Fetch and cache liked image from Firebase
+  async fetchAndCacheLikedImage(imageId, likeData) {
+    try {
+      const album = await this.getAlbumById(likeData.imageData.albumId);
+      if (!album) return null;
+      
+      const imageRef = ref(storage, `${album.firebasePath}/${likeData.imageData.filename}`);
+      const imageUrl = await getDownloadURL(imageRef);
+      
+      // Cache in liked cache
+      const cachedPath = await this.cacheLikedImage(imageId, likeData.imageData);
+      
+      if (cachedPath) {
+        return {
+          id: imageId,
+          ...likeData.imageData,
+          likedAt: likeData.timestamp,
+          isLiked: true,
+          uri: cachedPath
+        };
+      }
+      
+      return null;
+    } catch (error) {
+      Logger.error('Error fetching and caching liked image', error);
+      return null;
+    }
+  }
+
+  // 🔧 NEW: Remove liked image from cache
+  async removeLikedImage(imageId) {
+    try {
+      const safeFilename = `${imageId.replace(/[^a-zA-Z0-9]/g, '_')}.jpg`;
+      const localPath = `${this.LIKED_CACHE_DIR}${safeFilename}`;
+      
+      await FileSystem.deleteAsync(localPath, { idempotent: true });
+      Logger.info(`Removed liked image from cache: ${safeFilename}`);
+    } catch (error) {
+      Logger.error('Error removing liked image from cache', error);
+    }
+  }
+
+  // 🔧 NEW: Enforce liked cache size limit
+  async enforceLikedCacheSizeLimit() {
+    try {
+      const currentSize = await this.getLikedCacheSize();
+      
+      if (currentSize <= this.LIKED_CACHE_SIZE_LIMIT) {
+        return; // Within limit
+      }
+      
+      Logger.info(`Liked cache size ${(currentSize / (1024 * 1024)).toFixed(2)}MB exceeds ${(this.LIKED_CACHE_SIZE_LIMIT / (1024 * 1024)).toFixed(2)}MB limit`);
+      
+      // Get all liked cache files
+      const cacheDir = await FileSystem.readDirectoryAsync(this.LIKED_CACHE_DIR);
+      const fileInfos = [];
+      
+      for (const file of cacheDir) {
+        try {
+          const filePath = `${this.LIKED_CACHE_DIR}${file}`;
+          const fileInfo = await FileSystem.getInfoAsync(filePath);
+          if (fileInfo.exists) {
+            fileInfos.push({
+              name: file,
+              path: filePath,
+              size: fileInfo.size || 0,
+              timestamp: fileInfo.modificationTime || 0
+            });
+          }
+        } catch (error) {
+          continue;
+        }
+      }
+      
+      // Sort by timestamp (oldest first) for LRU
+      fileInfos.sort((a, b) => a.timestamp - b.timestamp);
+      
+      let removedSize = 0;
+      let removedCount = 0;
+      
+      // Remove oldest files until under limit
+      for (const fileInfo of fileInfos) {
+        if (currentSize - removedSize <= this.LIKED_CACHE_SIZE_LIMIT) {
+          break;
+        }
+        
+        try {
+          await FileSystem.deleteAsync(fileInfo.path);
+          removedSize += fileInfo.size;
+          removedCount++;
+          
+          Logger.debug(`Removed old liked cache file: ${fileInfo.name}`);
+        } catch (error) {
+          Logger.warn(`Failed to remove liked cache file: ${fileInfo.name}`, error);
+        }
+      }
+      
+      if (removedCount > 0) {
+        Logger.info(`Liked cache cleanup: Removed ${removedCount} files, freed ${(removedSize / (1024 * 1024)).toFixed(2)}MB`);
+      }
       
     } catch (error) {
-      Logger.error('Error generating cache corruption report', error);
-      return {
-        totalFiles: 0,
-        corruptedFiles: [],
-        healthyFiles: 0,
-        totalCorrupted: 0,
-        error: error.message
+      Logger.error('Error enforcing liked cache size limit', error);
+    }
+  }
+
+  // 🔧 NEW: Get liked cache size
+  async getLikedCacheSize() {
+    try {
+      const dirInfo = await FileSystem.getInfoAsync(this.LIKED_CACHE_DIR);
+      if (!dirInfo.exists) {
+        return 0;
+      }
+
+      const cacheDir = await FileSystem.readDirectoryAsync(this.LIKED_CACHE_DIR);
+      let totalSize = 0;
+      
+      for (const file of cacheDir) {
+        try {
+          const filePath = `${this.LIKED_CACHE_DIR}${file}`;
+          const fileInfo = await FileSystem.getInfoAsync(filePath);
+          totalSize += fileInfo.size || 0;
+        } catch (error) {
+          continue;
+        }
+      }
+      
+      return totalSize;
+    } catch (error) {
+      Logger.error('Error calculating liked cache size', error);
+      return 0;
+    }
+  }
+
+  // 🔧 NEW: Get album by ID
+  async getAlbumById(albumId) {
+    const albums = this.albumsCache || await this.getAlbums();
+    return albums.find(album => album.id === parseInt(albumId));
+  }
+
+  // 🔧 NEW: Set profile image for an album
+  async setAlbumProfileImage(albumId, imageData) {
+    try {
+      // Load existing profile images
+      const profileImages = await this.loadProfileImages();
+      
+      // Update the profile image for this album
+      profileImages[albumId] = {
+        uri: imageData.uri,
+        id: imageData.id,
+        filename: imageData.filename,
+        firebasePath: imageData.firebasePath,
+        timestamp: Date.now()
       };
+      
+      // Save to disk
+      await this.saveProfileImages(profileImages);
+      
+      // Update cache
+      if (this.albumsCache) {
+        const albumIndex = this.albumsCache.findIndex(album => album.id === parseInt(albumId));
+        if (albumIndex !== -1) {
+          this.albumsCache[albumIndex].profileImage = profileImages[albumId];
+        }
+      }
+      
+      Logger.info(`Profile image set for album ${albumId}`);
+      return true;
+    } catch (error) {
+      Logger.error('Error setting profile image', error);
+      return false;
     }
   }
 
-  // 🔧 NEW: Smart cache preheating based on usage patterns
-  async preheatCache(recentAlbumIds = []) {
-    if (!this.isMounted) {
-      return;
-    }
-
+  // 🔧 NEW: Load profile images from disk
+  async loadProfileImages() {
     try {
-      Logger.info('Starting smart cache preheating...');
+      const profileImagesFile = `${this.CACHE_DIR}profile_images.json`;
+      const fileInfo = await FileSystem.getInfoAsync(profileImagesFile);
       
-      // Preheat recently accessed albums
-      if (recentAlbumIds.length > 0) {
-        await this.batchPreloadImages(recentAlbumIds.slice(0, 3), 10);
+      if (fileInfo.exists) {
+        const content = await FileSystem.readAsStringAsync(profileImagesFile);
+        return JSON.parse(content);
+      }
+    } catch (error) {
+      Logger.warn('Error loading profile images', error);
+    }
+    return {};
+  }
+
+  // 🔧 NEW: Save profile images to disk
+  async saveProfileImages(profileImages) {
+    try {
+      const profileImagesFile = `${this.CACHE_DIR}profile_images.json`;
+      await FileSystem.writeAsStringAsync(profileImagesFile, JSON.stringify(profileImages));
+    } catch (error) {
+      Logger.error('Error saving profile images', error);
+    }
+  }
+
+  // 🔧 NEW: Get profile image for an album (with fallback)
+  async getAlbumProfileImage(albumId) {
+    try {
+      // Check custom profile images first
+      const profileImages = await this.loadProfileImages();
+      if (profileImages[albumId]) {
+        return profileImages[albumId];
       }
       
-      // Preheat album list
+      // Fallback to default profile image from album data
+      const album = await this.getAlbumById(albumId);
+      return album?.profileImage || null;
+    } catch (error) {
+      Logger.error('Error getting profile image', error);
+      return null;
+    }
+  }
+
+  // 🔧 NEW: Start periodic sync
+  startPeriodicSync() {
+    setInterval(() => {
+      this.forceSyncIfNeeded();
+    }, this.syncInterval);
+  }
+
+  // 🔧 NEW: Force sync if needed
+  async forceSyncIfNeeded() {
+    const timeSinceLastSync = Date.now() - this.lastSyncTime;
+    
+    if (timeSinceLastSync >= this.syncInterval && this.pendingLikes.size > 0) {
+      Logger.info('12-hour sync triggered');
+      await this.syncLikes();
+      this.lastSyncTime = Date.now();
+    }
+  }
+
+  // 🔧 NEW: Sync likes to Firebase
+  async syncLikes() {
+    if (this.pendingLikes.size === 0) return;
+
+    try {
+      const batch = writeBatch(db);
+      const userId = 'anonymous'; // For now, use anonymous user
+      
+      for (const [imageId, data] of this.pendingLikes) {
+        const docRef = doc(db, 'userLikes', `${userId}_${imageId}`);
+        batch.set(docRef, data);
+      }
+
+      await batch.commit();
+      Logger.info(`Synced ${this.pendingLikes.size} likes to Firebase`);
+      this.pendingLikes.clear();
+    } catch (error) {
+      Logger.error('Sync failed, will retry on next cycle', error);
+    }
+  }
+
+  // 🔧 NEW: On logout sync
+  async onLogout() {
+    if (this.pendingLikes.size > 0) {
+      Logger.info('Logout sync triggered');
+      await this.syncLikes();
+    }
+  }
+
+  // 🔧 FIXED: Enhanced clear cache
+  async clearCache() {
+    try {
+      // FIXED: Clear all caches
+      this.imageCache.clear();
+      this.imageListCache.clear();
+      this.albumsCache = null;
+      this.albumsCacheTime = null;
+      this.activeRequests.clear();
+      
+      await FileSystem.deleteAsync(this.CACHE_DIR, { idempotent: true });
+      await FileSystem.deleteAsync(this.URL_CACHE_FILE, { idempotent: true }); // Clear URL cache
+      
       if (this.isMounted) {
-        await this.getAlbums();
+        await this.initializeCacheDirectory();
       }
       
-      Logger.info('Cache preheating completed');
+      Logger.info('All caches cleared successfully');
       
+      // Track cache clear event
+      SentryService.trackEvent('cache_cleared', {
+        timestamp: new Date().toISOString(),
+      });
     } catch (error) {
-      Logger.error('Error in cache preheating', error);
+      Logger.error('Error clearing cache', error);
+      SentryService.captureException(error, {
+        tags: { component: 'FirebaseService', method: 'clearCache' }
+      });
+      throw error;
     }
   }
 
-  // 🔧 NEW: Service lifecycle management
-  dispose() {
-    Logger.info('Disposing FirebaseService...');
-    
-    this.isMounted = false;
-    
-    // Cancel all active operations
-    this.cancelActiveRequests();
-    
-    // Clear all caches
-    this.clearMemoryCache();
-    
-    // Clear tracking sets
-    this.corruptedCacheFiles.clear();
-    
-    Logger.info('FirebaseService disposed');
-  }
-
-  // 🔧 NEW: Service health monitoring
-  isHealthy() {
-    return this.isMounted && 
-           this.activeRequests.size < 50 && // Not overwhelmed with requests
-           this.corruptedCacheFiles.size < 10; // Not too many corrupted files
-  }
-
-  // 🔧 NEW: Emergency cleanup method
-  async emergencyCleanup() {
-    Logger.warn('Performing emergency cleanup...');
-    
+  // 🔧 NEW: Clear all data including statistics
+  async clearAllData() {
     try {
-      // Cancel all operations
-      this.cancelActiveRequests();
+      // Clear caches
+      await this.clearCache();
       
-      // Clear corrupted files
-      this.corruptedCacheFiles.clear();
+      // Clear statistics files
+      await FileSystem.deleteAsync(this.DATA_USAGE_FILE, { idempotent: true });
+      await FileSystem.deleteAsync(this.PERFORMANCE_FILE, { idempotent: true });
       
-      // Reset cleanup flag
-      this.cleanupInProgress = false;
+      // Reset statistics in memory
+      await this.resetAllStats();
       
-      // Clear memory cache
-      this.clearMemoryCache();
+      Logger.info('All data cleared successfully');
       
-      Logger.info('Emergency cleanup completed');
-      
+      // Track data clear event
+      SentryService.trackEvent('all_data_cleared', {
+        timestamp: new Date().toISOString(),
+      });
     } catch (error) {
-      Logger.error('Error during emergency cleanup', error);
+      Logger.error('Error clearing all data', error);
+      SentryService.captureException(error, {
+        tags: { component: 'FirebaseService', method: 'clearAllData' }
+      });
+      throw error;
     }
   }
 
-  // 🔧 NEW: Get service statistics
-  getServiceStats() {
-    return {
-      isMounted: this.isMounted,
-      activeRequests: this.activeRequests.size,
-      cachingOperations: this.cachingOperations.size,
-      memoryCacheSize: this.imageCache.size,
-      corruptedFiles: this.corruptedCacheFiles.size,
-      cleanupInProgress: this.cleanupInProgress,
-      albumsCached: !!this.albumsCache,
-      albumsCacheAge: this.albumsCacheTime ? Date.now() - this.albumsCacheTime : null,
-      isHealthy: this.isHealthy()
-    };
+  // 🔧 FIXED: Add method to clear only memory cache (keep files and URL cache)
+  clearMemoryCache() {
+    this.imageCache.clear();
+    this.imageListCache.clear();
+    this.albumsCache = null;
+    this.albumsCacheTime = null;
+    this.activeRequests.clear();
+    Logger.info('Memory cache cleared (URL cache preserved)');
+    
+    // Track memory cache clear
+    SentryService.trackEvent('memory_cache_cleared', {
+      timestamp: new Date().toISOString(),
+    });
+  }
+
+  // SIMPLE: Helper methods
+  getColorForFolder(folderName) {
+    const colors = [
+      '#FF6B6B', '#4ECDC4', '#45B7D1', '#96CEB4', 
+      '#FECA57', '#FF9FF3', '#6C5CE7', '#FD79A8'
+    ];
+    
+    if (!folderName) return colors[0];
+    
+    let hash = 0;
+    for (let i = 0; i < folderName.length; i++) {
+      hash = folderName.charCodeAt(i) + ((hash << 5) - hash);
+    }
+    
+    return colors[Math.abs(hash) % colors.length];
+  }
+
+  getDescriptionForFolder(folderName, imageCount) {
+    const count = imageCount || 0;
+    return `${count} beautiful memories from ${folderName || 'this album'}`;
+  }
+
+  // 🔧 FIXED: Enhanced service management
+  async dispose() {
+    this.isMounted = false;
+    this.activeRequests.clear();
+    
+    // 🔧 FIXED: Save URLs to disk before clearing memory cache
+    if (this.imageCache.size > 0) {
+      await this.saveCachedUrls();
+    }
+    
+    this.imageCache.clear();
+    this.imageListCache.clear();
+    this.albumsCache = null;
+    this.albumsCacheTime = null;
+    
+    // Track service disposal
+    SentryService.trackEvent('firebase_service_disposed', {
+      timestamp: new Date().toISOString(),
+    });
   }
 }
 
-// 🔧 CRITICAL FIX: Move export to end of file (was at the beginning)
 export default new FirebaseService();

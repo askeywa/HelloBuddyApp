@@ -1,41 +1,36 @@
-// 🔧 FIX: Proper logging system instead of console.log everywhere
+// src/utils/Logger.js - Enhanced logging for debugging image loading issues
 class Logger {
-    constructor() {
-      this.isDevelopment = __DEV__;
-    }
-  
-    debug(message, ...args) {
-      if (this.isDevelopment) {
-        console.log(`[DEBUG] ${message}`, ...args);
-      }
-    }
-  
-    info(message, ...args) {
-      if (this.isDevelopment) {
-        console.info(`[INFO] ${message}`, ...args);
-      }
-    }
-  
-    warn(message, ...args) {
-      if (this.isDevelopment) {
-        console.warn(`[WARN] ${message}`, ...args);
-      }
-      // In production, you might want to send to crash reporting service
-    }
-  
-    error(message, error, ...args) {
-      if (this.isDevelopment) {
-        console.error(`[ERROR] ${message}`, error, ...args);
-      }
-      // In production, send to crash reporting service like Crashlytics
-    }
-  
-    performance(label, startTime) {
-      if (this.isDevelopment) {
-        const duration = Date.now() - startTime;
-        console.log(`[PERF] ${label}: ${duration}ms`);
-      }
+  static info(message, data = null) {
+    if (__DEV__) {
+      console.log(`[INFO] ${message}`, data || '');
     }
   }
-  
-  export default new Logger();
+
+  static warn(message, data = null) {
+    if (__DEV__) {
+      console.warn(`[WARN] ${message}`, data || '');
+    }
+  }
+
+  static error(message, error = null) {
+    if (__DEV__) {
+      console.error(`[ERROR] ${message}`, error || '');
+    }
+  }
+
+  static debug(message, data = null) {
+    if (__DEV__) {
+      console.log(`[DEBUG] ${message}`, data || '');
+    }
+  }
+
+  // FIXED: Add performance logging for image loading
+  static performance(action, startTime) {
+    if (__DEV__) {
+      const duration = Date.now() - startTime;
+      console.log(`[PERF] ${action} took ${duration}ms`);
+    }
+  }
+}
+
+export default Logger;

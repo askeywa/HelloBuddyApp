@@ -10,285 +10,259 @@ import {
   SafeAreaView,
   ScrollView,
   ActivityIndicator,
+  Image as RNImage,
 } from 'react-native';
-import { Image } from 'react-native';
+import { Image } from 'expo-image';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { Colors } from '../../constants/Colors';
-import FirebaseService from '../../services/FirebaseService';
 import Logger from '../../utils/Logger';
 
-// Custom hook for responsive dimensions
-const useDimensions = () => {
-  const [dimensions, setDimensions] = useState(Dimensions.get('window'));
-  
-  useEffect(() => {
-    const subscription = Dimensions.addEventListener('change', ({ window }) => {
-      setDimensions(window);
-    });
-    
-    return subscription?.remove || (() => {});
-  }, []);
-  
-  return dimensions;
-};
-
 const ImageViewer = ({ 
-  visible, 
-  images, 
+  visible = false, 
+  images = [], 
   initialIndex = 0, 
-  onClose, 
-  onImageChange 
+  onClose = () => {}, 
+  onImageChange = () => {},
+  showLikeButton = false,
+  onLikeToggle = null,
+  isProfileImageSelection = false,
+  onProfileImageSelect = null
 }) => {
-  // ✅ Use responsive dimensions instead of static ones
-  const { width: screenWidth, height: screenHeight } = useDimensions();
+  const { width: screenWidth, height: screenHeight } = Dimensions.get('window');
   const insets = useSafeAreaInsets();
   
-  const [currentIndex, setCurrentIndex] = useState(initialIndex);
-  const [imageStates, setImageStates] = useState({});
-  const [fullQualityImages, setFullQualityImages] = useState({});
+  // SIMPLE: Always ensure images is an array
+  const safeImages = useMemo(() => {
+    return Array.isArray(images) ? images : [];
+  }, [images]);
   
-  // ✅ Request cache to prevent race conditions
-  const activeRequests = useRef(new Map());
+  const totalImages = safeImages.length;
+  
+  // SIMPLE: Ensure index is valid
+  const safeInitialIndex = useMemo(() => {
+    return Math.max(0, Math.min(initialIndex || 0, totalImages - 1));
+  }, [initialIndex, totalImages]);
+  
+  const [currentIndex, setCurrentIndex] = useState(safeInitialIndex);
+  const [imageStates, setImageStates] = useState({});
+  const [hasScrolledToInitialRef, setHasScrolledToInitialRef] = useState(false);
+  const [preloadedImages, setPreloadedImages] = useState(new Set());
+  
   const scrollViewRef = useRef(null);
   const isMountedRef = useRef(true);
+  const previousVisibleRef = useRef(false);
 
-  // ✅ FIX: Memoize dynamic styles to prevent unnecessary re-renders
-  const imageStyle = useMemo(() => ({
-    width: screenWidth,
-    height: screenHeight * 0.7
-  }), [screenWidth, screenHeight]);
-
-  const headerStyle = useMemo(() => [
-    styles.header,
-    { paddingTop: insets.top }
-  ], [insets.top]);
-
-  const bottomControlsStyle = useMemo(() => [
-    styles.bottomControls,
-    { paddingBottom: insets.bottom }
-  ], [insets.bottom]);
-
-  // ✅ Cleanup on unmount
+  // FIXED: Only reset when visible changes from false to true
   useEffect(() => {
-    isMountedRef.current = true;
-    return () => {
-      isMountedRef.current = false;
-      activeRequests.current.clear();
-    };
-  }, []);
-
-  // ✅ FIX: Reset states when modal opens/closes
-  useEffect(() => {
-    if (visible) {
-      isMountedRef.current = true;
-    } else {
-      // Clear states when modal closes to prevent memory leaks
-      setImageStates({});
-      setFullQualityImages({});
-      activeRequests.current.clear();
+    if (visible && !previousVisibleRef.current) {
+      const validIndex = Math.max(0, Math.min(initialIndex || 0, totalImages - 1));
+      setCurrentIndex(validIndex);
+      setHasScrolledToInitialRef(false);
+      Logger.info(`ImageViewer opened at index: ${validIndex}`, { 
+        totalImages, 
+        initialIndex 
+      });
     }
-  }, [visible]);
+    previousVisibleRef.current = visible;
+  }, [visible, initialIndex, totalImages]);
 
-  // Update current index when initialIndex changes
+  // FIXED: Scroll to initial position when modal opens
   useEffect(() => {
-    if (isMountedRef.current && visible) {
-      setCurrentIndex(initialIndex);
+    if (visible && !hasScrolledToInitialRef && scrollViewRef.current) {
+      const targetIndex = Math.max(0, Math.min(initialIndex || 0, totalImages - 1));
       setTimeout(() => {
-        if (isMountedRef.current && scrollViewRef.current) {
-          scrollViewRef.current.scrollTo({
-            x: initialIndex * screenWidth,
-            animated: false
+        if (scrollViewRef.current && isMountedRef.current) {
+          scrollViewRef.current.scrollTo({ 
+            x: targetIndex * screenWidth, 
+            animated: false 
           });
+          setHasScrolledToInitialRef(true);
+          Logger.info(`Scrolled to initial position: ${targetIndex}`);
         }
-      }, 50);
+      }, 100); // Small delay to ensure modal is fully rendered
     }
-  }, [initialIndex, screenWidth, visible]);
+  }, [visible, hasScrolledToInitialRef, initialIndex, totalImages, screenWidth]);
 
-  // ✅ CRITICAL FIX: Enhanced race condition protection with atomic state updates
-  const loadFullQualityImage = useCallback(async (index) => {
-    if (!images[index] || !isMountedRef.current) return;
-    
-    const cacheKey = `${images[index].albumId}_${images[index].filename}_full`;
-    
-    // Check if already loaded or loading
-    if (fullQualityImages[index] || activeRequests.current.has(cacheKey)) {
-      return activeRequests.current.get(cacheKey);
-    }
-
-    // ✅ CRITICAL FIX: Atomic state update BEFORE creating request
-    setImageStates(prev => {
-      if (prev[index]?.loading) return prev; // Already loading
-      return { ...prev, [index]: { loading: true, error: false } };
-    });
-
-    const requestPromise = (async () => {
-      try {
-        const albumId = images[index].albumId;
-        const fetchedImages = await FirebaseService.getAlbumImages(albumId, {
-          quality: 'full',
-          enableOfflineCache: true,
-          limit: null
-        });
-        
-        const fullQualityImage = fetchedImages.find(img => 
-          img.filename === images[index].filename
-        );
-        
-        if (fullQualityImage && isMountedRef.current) {
-          setFullQualityImages(prev => ({ 
-            ...prev, 
-            [index]: fullQualityImage.uri 
-          }));
-          setImageStates(prev => ({ ...prev, [index]: { loading: false, error: false } }));
-        }
-        
-      } catch (error) {
-        Logger.error('Error loading full quality image:', error);
-        if (isMountedRef.current) {
-          setImageStates(prev => ({ ...prev, [index]: { loading: false, error: true } }));
-        }
-      } finally {
-        // ✅ CRITICAL FIX: Always remove from active requests
-        activeRequests.current.delete(cacheKey);
-      }
-    })();
-    
-    // ✅ Store the promise to prevent duplicates
-    activeRequests.current.set(cacheKey, requestPromise);
-    
-    return requestPromise;
-  }, [images, fullQualityImages]);
-
-  // Load images when viewer opens
-  useEffect(() => {
-    if (visible && images[currentIndex] && isMountedRef.current) {
-      loadFullQualityImage(currentIndex);
-      
-      // Preload adjacent images for smoother swiping
-      if (currentIndex > 0) loadFullQualityImage(currentIndex - 1);
-      if (currentIndex < images.length - 1) loadFullQualityImage(currentIndex + 1);
-    }
-  }, [visible, currentIndex, images, loadFullQualityImage]);
-
-  // ✅ FIX: Enhanced navigation with better state management
-  const goToNext = useCallback(() => {
-    if (currentIndex < images.length - 1 && isMountedRef.current) {
-      const newIndex = currentIndex + 1;
-      setCurrentIndex(newIndex);
-      onImageChange?.(newIndex);
-      
-      // Scroll to new position
-      if (scrollViewRef.current) {
-        scrollViewRef.current.scrollTo({
-          x: newIndex * screenWidth,
-          animated: true
-        });
-      }
-      
-      // Preload next image
-      if (newIndex < images.length - 1) {
-        loadFullQualityImage(newIndex + 1);
-      }
-    }
-  }, [currentIndex, images.length, onImageChange, loadFullQualityImage, screenWidth]);
-
-  const goToPrevious = useCallback(() => {
-    if (currentIndex > 0 && isMountedRef.current) {
-      const newIndex = currentIndex - 1;
-      setCurrentIndex(newIndex);
-      onImageChange?.(newIndex);
-      
-      // Scroll to new position
-      if (scrollViewRef.current) {
-        scrollViewRef.current.scrollTo({
-          x: newIndex * screenWidth,
-          animated: true
-        });
-      }
-      
-      // Preload previous image
-      if (newIndex > 0) {
-        loadFullQualityImage(newIndex - 1);
-      }
-    }
-  }, [currentIndex, onImageChange, loadFullQualityImage, screenWidth]);
-
-  // ✅ FIX: Better scroll handling with debouncing
-  const scrollTimeoutRef = useRef(null);
-  
-  const handleScrollEnd = useCallback((event) => {
+  // NEW: Progressive image preloading
+  const preloadAdjacentImages = useCallback((centerIndex) => {
     if (!isMountedRef.current) return;
     
-    // Clear previous timeout
-    if (scrollTimeoutRef.current) {
-      clearTimeout(scrollTimeoutRef.current);
+    const indicesToPreload = [];
+    // Preload 2 images before and 2 images after current index
+    for (let i = Math.max(0, centerIndex - 2); i <= Math.min(totalImages - 1, centerIndex + 2); i++) {
+      if (i !== centerIndex && !preloadedImages.has(i)) {
+        indicesToPreload.push(i);
+      }
     }
     
-    // Debounce scroll events
-    scrollTimeoutRef.current = setTimeout(() => {
-      if (!isMountedRef.current) return;
+    indicesToPreload.forEach(index => {
+      const image = safeImages[index];
+      if (image && image.uri) {
+        // Use expo-image's preload functionality
+        Image.prefetch(image.uri).then(() => {
+          if (isMountedRef.current) {
+            setPreloadedImages(prev => new Set([...prev, index]));
+            Logger.info(`Preloaded image at index: ${index}`);
+          }
+        }).catch(error => {
+          Logger.warn(`Failed to preload image at index: ${index}`, error);
+        });
+      }
+    });
+  }, [safeImages, totalImages, preloadedImages]);
+
+  // FIXED: Stable navigation functions
+  const goToNext = useCallback(() => {
+    if (currentIndex < totalImages - 1) {
+      const newIndex = currentIndex + 1;
+      setCurrentIndex(newIndex);
+      onImageChange(newIndex);
       
-      const newIndex = Math.round(event.nativeEvent.contentOffset.x / screenWidth);
-      if (newIndex !== currentIndex && newIndex >= 0 && newIndex < images.length) {
-        setCurrentIndex(newIndex);
-        onImageChange?.(newIndex);
-        
-        // Load full quality for new current image and adjacent ones
-        loadFullQualityImage(newIndex);
-        if (newIndex > 0) loadFullQualityImage(newIndex - 1);
-        if (newIndex < images.length - 1) loadFullQualityImage(newIndex + 1);
+      // Preload adjacent images
+      preloadAdjacentImages(newIndex);
+      
+      if (scrollViewRef.current) {
+        scrollViewRef.current.scrollTo({ x: newIndex * screenWidth, animated: true });
       }
-    }, 100);
-  }, [currentIndex, images.length, onImageChange, loadFullQualityImage, screenWidth]);
+    }
+  }, [currentIndex, totalImages, onImageChange, screenWidth, preloadAdjacentImages]);
 
-  // ✅ Cleanup scroll timeout
-  useEffect(() => {
-    return () => {
-      if (scrollTimeoutRef.current) {
-        clearTimeout(scrollTimeoutRef.current);
+  const goToPrevious = useCallback(() => {
+    if (currentIndex > 0) {
+      const newIndex = currentIndex - 1;
+      setCurrentIndex(newIndex);
+      onImageChange(newIndex);
+      
+      // Preload adjacent images
+      preloadAdjacentImages(newIndex);
+      
+      if (scrollViewRef.current) {
+        scrollViewRef.current.scrollTo({ x: newIndex * screenWidth, animated: true });
       }
-    };
-  }, []);
+    }
+  }, [currentIndex, onImageChange, screenWidth, preloadAdjacentImages]);
 
-  // ✅ Optimized Image Component with proper cleanup and error handling
-  const OptimizedImageItem = React.memo(({ image, index }) => {
-    const [imageLoaded, setImageLoaded] = useState(false);
-    const [imageError, setImageError] = useState(false);
-    const itemMountedRef = useRef(true);
+  // FIXED: Stable scroll handler
+  const handleScrollEnd = useCallback((event) => {
+    const newIndex = Math.round(event.nativeEvent.contentOffset.x / screenWidth);
+    if (newIndex !== currentIndex && newIndex >= 0 && newIndex < totalImages) {
+      setCurrentIndex(newIndex);
+      onImageChange(newIndex);
+      
+      // Preload adjacent images
+      preloadAdjacentImages(newIndex);
+    }
+  }, [currentIndex, totalImages, onImageChange, screenWidth, preloadAdjacentImages]);
+
+  // FIXED: Separate ImageItem component to prevent recreation
+  const ImageItem = React.memo(({ image, index }) => {
+    const [isLoading, setIsLoading] = useState(() => {
+      // FIXED: Check if image is already loaded in global state
+      return !imageStates[index]?.loaded;
+    });
+    const [hasError, setHasError] = useState(() => {
+      return imageStates[index]?.error || false;
+    });
+    const [isPreloaded, setIsPreloaded] = useState(() => {
+      return preloadedImages.has(index);
+    });
     
-    useEffect(() => {
-      itemMountedRef.current = true;
-      return () => {
-        itemMountedRef.current = false;
-      };
-    }, []);
+    if (!image || !image.uri) {
+      return (
+        <View style={[styles.imageWrapper, { width: screenWidth }]}>
+          <View style={styles.imageErrorOverlay}>
+            <Text style={styles.errorText}>Invalid image</Text>
+          </View>
+        </View>
+      );
+    }
 
     const handleImageLoad = useCallback(() => {
-      if (itemMountedRef.current && isMountedRef.current) {
-        setImageLoaded(true);
+      if (isMountedRef.current) {
+        setIsLoading(false);
+        setHasError(false);
+        // FIXED: Update global state only if not already loaded
+        setImageStates(prev => {
+          if (prev[index]?.loaded) return prev; // Don't update if already loaded
+          return {
+            ...prev,
+            [index]: { loaded: true, error: false }
+          };
+        });
       }
-    }, []);
+    }, [index]);
 
     const handleImageError = useCallback(() => {
-      if (itemMountedRef.current && isMountedRef.current) {
-        setImageError(true);
-        Logger.error('Image load error for index:', index);
+      if (isMountedRef.current) {
+        setIsLoading(false);
+        setHasError(true);
+        // FIXED: Update global state only if not already marked as error
+        setImageStates(prev => {
+          if (prev[index]?.error) return prev; // Don't update if already marked as error
+          return {
+            ...prev,
+            [index]: { loaded: false, error: true }
+          };
+        });
       }
     }, [index]);
 
     const handleRetry = useCallback(() => {
-      if (itemMountedRef.current && isMountedRef.current) {
-        setImageError(false);
-        setImageLoaded(false);
-        loadFullQualityImage(index);
-      }
-    }, [index, loadFullQualityImage]);
+      setIsLoading(true);
+      setHasError(false);
+      // FIXED: Reset global state for retry
+      setImageStates(prev => ({
+        ...prev,
+        [index]: { loaded: false, error: false }
+      }));
+    }, [index]);
 
-    const imageState = imageStates[index] || {};
-    const fullQualityUri = fullQualityImages[index];
-    
-    // Use full quality if available, otherwise use medium quality
-    const imageUri = fullQualityUri || image.uri;
+    // NEW: Progressive loading with placeholder
+    const renderProgressiveImage = () => {
+      return (
+        <View style={styles.imageWrapper}>
+          {/* Placeholder/Thumbnail */}
+          {isLoading && !hasError && (
+            <View style={styles.placeholderContainer}>
+              <ActivityIndicator size="large" color="white" />
+              <Text style={styles.loadingText}>
+                {isPreloaded ? 'Loading...' : 'Preloading...'}
+              </Text>
+            </View>
+          )}
+          
+          {/* Main Image with Progressive Loading */}
+          <Image
+            source={{ uri: image.uri }}
+            style={[styles.image, { width: screenWidth, height: screenHeight * 0.7 }]}
+            contentFit="contain"
+            transition={200}
+            placeholder={isPreloaded ? null : { blurhash: 'L6PZ0Si_.AyE_3t7t7R**0o#DgR4' }}
+            onLoad={handleImageLoad}
+            onError={handleImageError}
+            onLoadStart={() => {
+              // FIXED: Only set loading if not already loaded
+              if (!imageStates[index]?.loaded) {
+                setIsLoading(true);
+              }
+            }}
+            cachePolicy="memory-disk"
+            priority={isPreloaded ? 'high' : 'normal'}
+          />
+          
+          {hasError && (
+            <View style={styles.imageErrorOverlay}>
+              <Text style={styles.errorText}>Failed to load image</Text>
+              <TouchableOpacity
+                style={styles.retryButton}
+                onPress={handleRetry}
+              >
+                <Text style={styles.retryButtonText}>Retry</Text>
+              </TouchableOpacity>
+            </View>
+          )}
+        </View>
+      );
+    };
     
     return (
       <ScrollView
@@ -298,96 +272,28 @@ const ImageViewer = ({
         minimumZoomScale={1}
         showsVerticalScrollIndicator={false}
         showsHorizontalScrollIndicator={false}
-        bouncesZoom={true}
-        // ✅ FIX: Better zoom performance
-        scrollEventThrottle={16}
-        decelerationRate="fast"
       >
-        <View style={styles.imageWrapper}>
-          {/* Main optimized image */}
-          <Image
-            source={{ uri: imageUri }}
-            style={[styles.image, imageStyle]}
-            contentFit="contain"
-            transition={300}
-            placeholder={image.blurhash || 'LKN]RdIAs.xbOTk7jLay4.o|=|yD'}
-            cachePolicy="memory-disk"
-            priority="high"
-            onLoad={handleImageLoad}
-            onError={handleImageError}
-            // ✅ FIX: Better accessibility
-            accessibilityLabel={`Image ${index + 1}: ${image.filename}`}
-            accessibilityRole="image"
-          />
-          
-          {/* Loading overlay for full quality */}
-          {imageState.loading && (
-            <View style={styles.qualityLoadingOverlay}>
-              <ActivityIndicator size="small" color="white" />
-              <Text style={styles.qualityLoadingText}>Loading HD...</Text>
-            </View>
-          )}
-          
-          {/* Loading state */}
-          {!imageLoaded && !imageError && (
-            <View style={styles.imageLoadingOverlay}>
-              <ActivityIndicator size="large" color="white" />
-              <Text style={styles.imageLoadingText}>Loading image...</Text>
-            </View>
-          )}
-          
-          {/* Error state with better error handling */}
-          {imageError && (
-            <View style={styles.imageErrorOverlay}>
-              <Text style={styles.errorIcon}>⚠️</Text>
-              <Text style={styles.errorText}>Failed to load image</Text>
-              <Text style={styles.errorSubText}>Check your internet connection</Text>
-              <TouchableOpacity
-                style={styles.retryButton}
-                onPress={handleRetry}
-                accessibilityRole="button"
-                accessibilityLabel="Retry loading image"
-              >
-                <Text style={styles.retryButtonText}>Retry</Text>
-              </TouchableOpacity>
-            </View>
-          )}
-          
-          {/* Quality indicator */}
-          {fullQualityUri && (
-            <View style={styles.qualityIndicator}>
-              <Text style={styles.qualityText}>HD</Text>
-            </View>
-          )}
-          
-          {/* Cache indicator */}
-          {image.isCached && (
-            <View style={styles.cacheIndicator}>
-              <Text style={styles.cacheText}>📦</Text>
-            </View>
-          )}
-
-          {/* ✅ FIX: Error state indicator */}
-          {imageState.error && (
-            <View style={styles.errorIndicator}>
-              <Text style={styles.errorIndicatorText}>❌</Text>
-            </View>
-          )}
-        </View>
+        {renderProgressiveImage()}
       </ScrollView>
     );
   });
 
-  // ✅ FIX: Add error boundary protection
-  const handleModalError = useCallback((error) => {
-    Logger.error('ImageViewer modal error:', error);
-    // Gracefully close modal on critical errors
-    onClose?.();
-  }, [onClose]);
+  // FIXED: Memoized image items to prevent re-creation
+  const imageItems = useMemo(() => {
+    return safeImages.map((image, index) => (
+      <ImageItem key={`${image.id || image.uri}_${index}`} image={image} index={index} />
+    ));
+  }, [safeImages]); // FIXED: Removed ImageItem dependency
 
-  const currentImage = images[currentIndex];
+  // SIMPLE: Don't render if no images or not visible
+  if (!visible || totalImages === 0) {
+    return null;
+  }
 
-  if (!visible || !currentImage) return null;
+  const currentImage = safeImages[currentIndex];
+  if (!currentImage) {
+    return null;
+  }
 
   return (
     <Modal
@@ -395,58 +301,53 @@ const ImageViewer = ({
       transparent={true}
       animationType="fade"
       onRequestClose={onClose}
-      supportedOrientations={['portrait', 'landscape']}
-      // ✅ FIX: Better modal error handling
-      onOrientationChange={() => {
-        // Force re-render on orientation change
-        setTimeout(() => {
-          if (scrollViewRef.current && isMountedRef.current) {
-            scrollViewRef.current.scrollTo({
-              x: currentIndex * screenWidth,
-              animated: false
-            });
-          }
-        }, 100);
-      }}
     >
       <StatusBar hidden />
       <View style={styles.container}>
-        {/* Header with proper safe area handling */}
-        <SafeAreaView style={headerStyle}>
-          <TouchableOpacity 
-            style={styles.closeButton} 
-            onPress={onClose}
-            accessibilityRole="button"
-            accessibilityLabel="Close image viewer"
-            hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
-          >
+        <SafeAreaView style={[styles.header, { paddingTop: insets.top }]}>
+          <TouchableOpacity style={styles.closeButton} onPress={onClose}>
             <Text style={styles.closeButtonText}>✕</Text>
           </TouchableOpacity>
           
           <Text style={styles.imageCounter}>
-            {currentIndex + 1} of {images.length}
+            {currentIndex + 1} of {totalImages}
           </Text>
           
-          <TouchableOpacity 
-            style={styles.infoButton}
-            onPress={() => {
-              Logger.info('Image info:', {
-                filename: currentImage.filename,
-                size: currentImage.size,
-                index: currentIndex,
-                cached: currentImage.isCached,
-                hasFullQuality: !!fullQualityImages[currentIndex]
-              });
-            }}
-            accessibilityRole="button"
-            accessibilityLabel="View image information"
-            hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
-          >
-            <Text style={styles.infoButtonText}>ℹ</Text>
-          </TouchableOpacity>
+          {showLikeButton && onLikeToggle && (
+            <TouchableOpacity 
+              style={[styles.likeButton, safeImages[currentIndex]?.isLiked && styles.likedButton]} 
+              onPress={() => {
+                const currentImage = safeImages[currentIndex];
+                if (currentImage && currentImage.id) {
+                  onLikeToggle(currentImage.id, currentImage);
+                }
+              }}
+            >
+              <Text style={[styles.likeButtonText, safeImages[currentIndex]?.isLiked && styles.likedButtonText]}>
+                {safeImages[currentIndex]?.isLiked ? '❤️' : '🤍'}
+              </Text>
+            </TouchableOpacity>
+          )}
+          
+          {isProfileImageSelection && onProfileImageSelect && (
+            <TouchableOpacity 
+              style={styles.profileImageButton} 
+              onPress={() => {
+                const currentImage = safeImages[currentIndex];
+                if (currentImage && currentImage.id) {
+                  onProfileImageSelect(currentImage);
+                }
+              }}
+            >
+              <Text style={styles.profileImageButtonText}>
+                📷 Set as Profile
+              </Text>
+            </TouchableOpacity>
+          )}
+          
+          {!showLikeButton && !isProfileImageSelection && <View style={styles.placeholder} />}
         </SafeAreaView>
 
-        {/* Main Image Area with Horizontal ScrollView for Swipe */}
         <View style={styles.imageContainer}>
           <ScrollView
             ref={scrollViewRef}
@@ -455,35 +356,17 @@ const ImageViewer = ({
             showsHorizontalScrollIndicator={false}
             onMomentumScrollEnd={handleScrollEnd}
             style={styles.imageScrollView}
-            bounces={false}
-            removeClippedSubviews={true}
-            maxToRenderPerBatch={3}
-            windowSize={5}
-            // ✅ FIX: Better scroll performance
-            scrollEventThrottle={16}
-            decelerationRate="fast"
-            keyboardShouldPersistTaps="handled"
           >
-            {images.map((image, index) => (
-              <OptimizedImageItem
-                key={`${image.id}_${index}`}
-                image={image}
-                index={index}
-              />
-            ))}
+            {imageItems}
           </ScrollView>
         </View>
 
-        {/* Bottom Controls with proper safe area handling */}
-        <SafeAreaView style={bottomControlsStyle}>
+        <SafeAreaView style={[styles.bottomControls, { paddingBottom: insets.bottom }]}>
           <View style={styles.controlsRow}>
             <TouchableOpacity 
               style={[styles.navButton, currentIndex === 0 && styles.disabledButton]}
               onPress={goToPrevious}
               disabled={currentIndex === 0}
-              accessibilityRole="button"
-              accessibilityLabel="Go to previous image"
-              hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
             >
               <Text style={[styles.navButtonText, currentIndex === 0 && styles.disabledText]}>
                 ← Previous
@@ -491,52 +374,18 @@ const ImageViewer = ({
             </TouchableOpacity>
 
             <Text style={styles.imageIndexText}>
-              {currentIndex + 1} / {images.length}
+              {currentIndex + 1} / {totalImages}
             </Text>
 
             <TouchableOpacity 
-              style={[styles.navButton, currentIndex === images.length - 1 && styles.disabledButton]}
+              style={[styles.navButton, currentIndex === totalImages - 1 && styles.disabledButton]}
               onPress={goToNext}
-              disabled={currentIndex === images.length - 1}
-              accessibilityRole="button"
-              accessibilityLabel="Go to next image"
-              hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+              disabled={currentIndex === totalImages - 1}
             >
-              <Text style={[styles.navButtonText, currentIndex === images.length - 1 && styles.disabledText]}>
+              <Text style={[styles.navButtonText, currentIndex === totalImages - 1 && styles.disabledText]}>
                 Next →
               </Text>
             </TouchableOpacity>
-          </View>
-
-          <View style={styles.imageInfo}>
-            <Text 
-              style={[styles.imageName, { maxWidth: screenWidth - 40 }]} 
-              numberOfLines={1}
-              accessibilityLabel={`Image name: ${currentImage.filename}`}
-            >
-              {currentImage.filename}
-            </Text>
-            <View style={styles.imageDetailsRow}>
-              <Text style={styles.imageDetails}>
-                {Math.round(currentImage.size / 1024)}KB
-              </Text>
-              <Text style={styles.imageDivider}>•</Text>
-              <Text style={styles.imageDetails}>
-                {new Date(currentImage.timestamp).toLocaleDateString()}
-              </Text>
-              {currentImage.isCached && (
-                <>
-                  <Text style={styles.imageDivider}>•</Text>
-                  <Text style={styles.cachedLabel}>Cached</Text>
-                </>
-              )}
-              {fullQualityImages[currentIndex] && (
-                <>
-                  <Text style={styles.imageDivider}>•</Text>
-                  <Text style={styles.hdLabel}>HD</Text>
-                </>
-              )}
-            </View>
           </View>
         </SafeAreaView>
       </View>
@@ -569,14 +418,7 @@ const styles = StyleSheet.create({
     fontSize: 18,
     fontWeight: 'bold',
   },
-  imageCounter: {
-    flex: 1,
-    textAlign: 'center',
-    color: 'white',
-    fontSize: 16,
-    fontWeight: '600',
-  },
-  infoButton: {
+  likeButton: {
     width: 44,
     height: 44,
     borderRadius: 22,
@@ -584,10 +426,38 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     alignItems: 'center',
   },
-  infoButtonText: {
+  likeButtonText: {
+    fontSize: 18,
+  },
+  likedButton: {
+    backgroundColor: 'rgba(255, 192, 203, 0.3)',
+  },
+  likedButtonText: {
+    fontSize: 18,
+  },
+  profileImageButton: {
+    backgroundColor: 'rgba(76, 175, 80, 0.8)',
+    paddingHorizontal: 16,
+    paddingVertical: 8,
+    borderRadius: 20,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  profileImageButtonText: {
+    color: 'white',
+    fontSize: 14,
+    fontWeight: '600',
+  },
+  imageCounter: {
+    flex: 1,
+    textAlign: 'center',
     color: 'white',
     fontSize: 16,
-    fontWeight: 'bold',
+    fontWeight: '600',
+  },
+  placeholder: {
+    width: 44,
+    height: 44,
   },
   imageContainer: {
     flex: 1,
@@ -606,12 +476,8 @@ const styles = StyleSheet.create({
   imageWrapper: {
     position: 'relative',
   },
-  image: {
-    // Dynamic width and height are set via memoized styles
-  },
-  
-  // Loading states
-  imageLoadingOverlay: {
+  image: {},
+  placeholderContainer: {
     position: 'absolute',
     top: 0,
     left: 0,
@@ -620,30 +486,13 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     alignItems: 'center',
     backgroundColor: 'rgba(0, 0, 0, 0.5)',
+    zIndex: 1,
   },
-  imageLoadingText: {
+  loadingText: {
     color: 'white',
     fontSize: 14,
     marginTop: 12,
   },
-  qualityLoadingOverlay: {
-    position: 'absolute',
-    top: 20,
-    right: 20,
-    backgroundColor: 'rgba(0, 0, 0, 0.7)',
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderRadius: 16,
-    flexDirection: 'row',
-    alignItems: 'center',
-  },
-  qualityLoadingText: {
-    color: 'white',
-    fontSize: 12,
-    marginLeft: 8,
-  },
-  
-  // Error state
   imageErrorOverlay: {
     position: 'absolute',
     top: 0,
@@ -654,20 +503,10 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     backgroundColor: 'rgba(0, 0, 0, 0.8)',
   },
-  errorIcon: {
-    fontSize: 48,
-    marginBottom: 16,
-  },
   errorText: {
     color: 'white',
     fontSize: 16,
-    marginBottom: 8,
-    textAlign: 'center',
-  },
-  errorSubText: {
-    color: 'rgba(255, 255, 255, 0.7)',
-    fontSize: 14,
-    marginBottom: 20,
+    marginBottom: 16,
     textAlign: 'center',
   },
   retryButton: {
@@ -681,49 +520,6 @@ const styles = StyleSheet.create({
     fontSize: 16,
     fontWeight: '500',
   },
-  
-  // Quality and cache indicators
-  qualityIndicator: {
-    position: 'absolute',
-    top: 20,
-    left: 20,
-    backgroundColor: 'rgba(76, 175, 80, 0.8)',
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: 12,
-  },
-  qualityText: {
-    color: 'white',
-    fontSize: 10,
-    fontWeight: 'bold',
-  },
-  cacheIndicator: {
-    position: 'absolute',
-    top: 20,
-    left: 60,
-    backgroundColor: 'rgba(33, 150, 243, 0.8)',
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: 12,
-  },
-  cacheText: {
-    fontSize: 10,
-  },
-  
-  // ✅ FIX: Error indicator
-  errorIndicator: {
-    position: 'absolute',
-    top: 20,
-    left: 100,
-    backgroundColor: 'rgba(244, 67, 54, 0.8)',
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: 12,
-  },
-  errorIndicatorText: {
-    fontSize: 10,
-  },
-  
   bottomControls: {
     backgroundColor: 'rgba(0, 0, 0, 0.8)',
     paddingHorizontal: 20,
@@ -758,40 +554,6 @@ const styles = StyleSheet.create({
     color: 'white',
     fontSize: 16,
     fontWeight: '600',
-  },
-  imageInfo: {
-    alignItems: 'center',
-    paddingBottom: 10,
-  },
-  imageName: {
-    color: 'white',
-    fontSize: 16,
-    fontWeight: '600',
-    marginBottom: 6,
-  },
-  imageDetailsRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-  },
-  imageDetails: {
-    color: 'rgba(255, 255, 255, 0.7)',
-    fontSize: 12,
-  },
-  imageDivider: {
-    color: 'rgba(255, 255, 255, 0.5)',
-    fontSize: 12,
-    marginHorizontal: 8,
-  },
-  cachedLabel: {
-    color: '#4CAF50',
-    fontSize: 12,
-    fontWeight: '500',
-  },
-  // ✅ FIX: HD label style
-  hdLabel: {
-    color: '#76C7C0',
-    fontSize: 12,
-    fontWeight: '500',
   },
 });
 

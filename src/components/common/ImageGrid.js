@@ -1,5 +1,4 @@
 import React, { useState, useCallback, useMemo, useEffect, useRef } from 'react';
-import ImageSkeleton from './ImageSkeleton';
 import {
   View,
   StyleSheet,
@@ -10,24 +9,10 @@ import {
   ActivityIndicator,
   RefreshControl,
 } from 'react-native';
-import { Image } from 'react-native';
+import { Image } from 'expo-image';
 import { Colors } from '../../constants/Colors';
 import Logger from '../../utils/Logger';
-
-// Custom hook for responsive dimensions
-const useDimensions = () => {
-  const [dimensions, setDimensions] = useState(Dimensions.get('window'));
-  
-  useEffect(() => {
-    const subscription = Dimensions.addEventListener('change', ({ window }) => {
-      setDimensions(window);
-    });
-    
-    return subscription?.remove || (() => {});
-  }, []);
-  
-  return dimensions;
-};
+import ImageSkeleton from './ImageSkeleton';
 
 const ImageGrid = ({ 
   images, 
@@ -35,144 +20,118 @@ const ImageGrid = ({
   numColumns = 3, 
   onRefresh,
   refreshing = false,
-  onLoadMore,
-  hasMoreImages = false,
-  loading = false 
+  loading = false,
+  toggleImageSelection,
+  dimensions,
+  showLikeButton = false,
+  onLikeToggle = null,
+  onProfileImageSelect = null
 }) => {
-  // ✅ Use responsive dimensions instead of static ones
-  const { width } = useDimensions();
-  const isMountedRef = useRef(true);
-  const flatListRef = useRef(null);
-  const loadedImagesRef = useRef(new Set());
-  // ✅ FIX: Added activeRequests ref to prevent race conditions
-  const activeRequests = useRef(new Map());
-  // ✅ FIX: Added fullQualityImages state for high-res loading
-  const [fullQualityImages, setFullQualityImages] = useState({});
-  // ✅ FIX: Added imageStates for better loading state management
-  const [imageStates, setImageStates] = useState({});
+  // SIMPLE: Always ensure we have valid data
+  const safeImages = useMemo(() => {
+    return Array.isArray(images) ? images : [];
+  }, [images]);
 
-  // ✅ Dynamic image size calculation that responds to orientation changes
+  const safeDimensions = dimensions || Dimensions.get('window');
+  const safeNumColumns = Math.max(1, Math.min(numColumns || 3, 5));
+  
+  const [loadedImages, setLoadedImages] = useState(new Set());
+  const isMountedRef = useRef(true);
+  const previousImagesLengthRef = useRef(0);
+
+  // SIMPLE: Calculate image size
   const imageSpacing = 4;
   const containerPadding = 20;
-  const totalSpacing = imageSpacing * (numColumns - 1) + containerPadding * 2;
-  const imageSize = (width - totalSpacing) / numColumns;
+  const totalSpacing = imageSpacing * (safeNumColumns - 1) + containerPadding * 2;
+  const imageSize = (safeDimensions.width - totalSpacing) / safeNumColumns;
 
-  // ✅ Cleanup on unmount and data changes
+  // SIMPLE: Cleanup on unmount
   useEffect(() => {
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
-      // ✅ Clear loaded images cache when component unmounts
-      loadedImagesRef.current.clear();
-      // ✅ FIX: Clear active requests to prevent memory leaks
-      activeRequests.current.clear();
     };
   }, []);
 
-  // ✅ Clear loaded images cache when images data changes dramatically
+  // FIXED: Only clear loaded cache when images actually change, not just when length changes
   useEffect(() => {
-    if (images.length === 0) {
-      loadedImagesRef.current.clear();
-      // ✅ FIX: Clear states when images change
-      setFullQualityImages({});
-      setImageStates({});
-      activeRequests.current.clear();
-    }
-  }, [images]);
-
-  // ✅ Log image information only in development with proper logging
-  useEffect(() => {
-    if (__DEV__ && images.length > 0) {
-      Logger.debug('Firebase Image IDs:', images.map(img => img.id));
-    }
-  }, [images]);
-
-  // ✅ FIX: Improved loadFullQualityImage with race condition handling
-  const loadFullQualityImage = useCallback(async (index) => {
-    if (!images[index] || !isMountedRef.current) return;
+    const currentLength = safeImages.length;
+    const previousLength = previousImagesLengthRef.current;
     
-    const cacheKey = `${images[index].albumId}_${images[index].filename}_full`;
+    // FIXED: Only clear if images array is completely empty or if we have a significant change
+    if (currentLength === 0 && previousLength > 0) {
+      setLoadedImages(new Set());
+    }
     
-    // Check if already loaded or loading
-    if (fullQualityImages[index] || activeRequests.current.has(cacheKey)) {
-      return activeRequests.current.get(cacheKey);
+    previousImagesLengthRef.current = currentLength;
+  }, [safeImages.length]);
+
+  // FIXED: Memoized Image item component to prevent re-creation
+  const ImageItem = useMemo(() => React.memo(({ item, index }) => {
+    // SIMPLE: Null safety
+    if (!item || !item.id || !item.uri) {
+      return (
+        <View style={[styles.imageContainer, { width: imageSize, height: imageSize }]}>
+          <View style={styles.errorOverlay}>
+            <Text style={styles.errorText}>Invalid Image</Text>
+          </View>
+        </View>
+      );
     }
 
-    // Atomic state update BEFORE creating request
-    setImageStates(prev => {
-      if (prev[index]?.loading) return prev; // Already loading
-      return { ...prev, [index]: { loading: true, error: false } };
-    });
-
-    const requestPromise = (async () => {
-      try {
-        // Simulate high-quality image loading (replace with actual implementation)
-        await new Promise(resolve => setTimeout(resolve, 1000));
-        
-        if (isMountedRef.current) {
-          setFullQualityImages(prev => ({ ...prev, [index]: true }));
-          setImageStates(prev => ({ ...prev, [index]: { loading: false, error: false } }));
-        }
-      } catch (error) {
-        Logger.error('Failed to load full quality image:', error);
-        if (isMountedRef.current) {
-          setImageStates(prev => ({ ...prev, [index]: { loading: false, error: true } }));
-        }
-      } finally {
-        activeRequests.current.delete(cacheKey);
-      }
-    })();
-
-    activeRequests.current.set(cacheKey, requestPromise);
-    return requestPromise;
-  }, [images, fullQualityImages]);
-
-  // ✅ Optimized Image Item with proper memory management
-  const OptimizedImageItem = React.memo(({ item, index }) => {
     const [imageLoaded, setImageLoaded] = useState(() => 
-      loadedImagesRef.current.has(item.id) // Check if already loaded
+      loadedImages.has(item.id)
     );
     const [imageError, setImageError] = useState(false);
-    const itemMountedRef = useRef(true);
-    
-    useEffect(() => {
-      itemMountedRef.current = true;
-      return () => {
-        itemMountedRef.current = false;
-        // ✅ No state updates in cleanup - they're automatically cleaned up
-      };
-    }, []);
 
     const handleImageLoad = useCallback(() => {
-      if (itemMountedRef.current && isMountedRef.current) {
+      if (isMountedRef.current) {
         setImageLoaded(true);
-        loadedImagesRef.current.add(item.id); // Cache loaded state
+        setImageError(false);
+        // FIXED: Only update loaded images if not already loaded
+        setLoadedImages(prev => {
+          if (prev.has(item.id)) return prev; // Don't update if already loaded
+          return new Set([...prev, item.id]);
+        });
       }
     }, [item.id]);
 
     const handleImageError = useCallback(() => {
-      if (itemMountedRef.current && isMountedRef.current) {
+      if (isMountedRef.current) {
         setImageError(true);
-        loadedImagesRef.current.delete(item.id); // Remove from cache on error
-      }
-    }, [item.id]);
-
-    const handleRetry = useCallback(() => {
-      if (itemMountedRef.current && isMountedRef.current) {
-        setImageError(false);
         setImageLoaded(false);
-        loadedImagesRef.current.delete(item.id);
+        // FIXED: Remove from loaded images on error
+        setLoadedImages(prev => {
+          const newSet = new Set(prev);
+          newSet.delete(item.id);
+          return newSet;
+        });
       }
     }, [item.id]);
 
     const handlePress = useCallback(() => {
-      onImagePress(item, index);
+      if (onImagePress && typeof onImagePress === 'function') {
+        onImagePress(item, index);
+      }
     }, [item, index, onImagePress]);
 
-    // ✅ FIX: Handle long press for full quality loading
     const handleLongPress = useCallback(() => {
-      loadFullQualityImage(index);
-    }, [index, loadFullQualityImage]);
+      // Show action sheet with options
+      if (onProfileImageSelect && typeof onProfileImageSelect === 'function') {
+        onProfileImageSelect(item);
+      }
+    }, [item, onProfileImageSelect]);
+
+    const handleRetry = useCallback(() => {
+      setImageError(false);
+      setImageLoaded(false);
+      // FIXED: Remove from loaded images when retrying
+      setLoadedImages(prev => {
+        const newSet = new Set(prev);
+        newSet.delete(item.id);
+        return newSet;
+      });
+    }, [item.id]);
 
     return (
       <TouchableOpacity
@@ -180,21 +139,18 @@ const ImageGrid = ({
         onPress={handlePress}
         onLongPress={handleLongPress}
         activeOpacity={0.8}
-        accessibilityRole="imagebutton"
-        accessibilityLabel={`Image ${index + 1}, ${item.filename || 'untitled'}`}
       >
         <Image
           source={{ uri: item.uri }}
           style={styles.image}
           contentFit="cover"
           transition={200}
-          placeholder={item.blurhash || 'LKN]RdIAs.xbOTk7jLay4.o|=|yD'}
           cachePolicy="memory-disk"
           onLoad={handleImageLoad}
           onError={handleImageError}
         />
         
-        {/* ✅ Better loading state with skeleton */}
+        {/* SIMPLE: Loading state */}
         {!imageLoaded && !imageError && (
           <ImageSkeleton 
             width={imageSize} 
@@ -203,28 +159,18 @@ const ImageGrid = ({
           />
         )}
         
-        {/* ✅ FIX: Show loading indicator for full quality images */}
-        {imageStates[index]?.loading && (
-          <View style={styles.fullQualityLoadingOverlay}>
-            <ActivityIndicator size="small" color={Colors.primary} />
-            <Text style={styles.loadingText}>HD</Text>
-          </View>
-        )}
-        
-        {/* Error state with retry option */}
+        {/* SIMPLE: Error state */}
         {imageError && (
           <TouchableOpacity 
             style={styles.errorOverlay}
             onPress={handleRetry}
-            accessibilityRole="button"
-            accessibilityLabel="Retry loading image"
           >
             <Text style={styles.errorIcon}>⚠️</Text>
             <Text style={styles.errorText}>Tap to retry</Text>
           </TouchableOpacity>
         )}
         
-        {/* Selection overlay (if selected) */}
+        {/* SIMPLE: Selection overlay */}
         {item.isSelected && (
           <View style={styles.selectedOverlay}>
             <View style={styles.checkmarkContainer}>
@@ -233,37 +179,58 @@ const ImageGrid = ({
           </View>
         )}
 
-        {/* Cache indicator (shows green dot if cached locally) */}
+        {/* SIMPLE: Cache indicator */}
         {item.isCached && (
           <View style={styles.cacheIndicator}>
             <View style={styles.cacheDot} />
           </View>
         )}
 
-        {/* ✅ FIX: Full quality indicator */}
-        {fullQualityImages[index] && (
-          <View style={styles.hdIndicator}>
-            <Text style={styles.hdText}>HD</Text>
-          </View>
+        {/* SIMPLE: Like button - Only show when explicitly enabled */}
+        {showLikeButton && onLikeToggle && (
+          <TouchableOpacity
+            style={[styles.likeButton, item.isLiked && styles.likedButton]}
+            onPress={() => onLikeToggle(item.id, item)}
+            activeOpacity={0.7}
+          >
+            <Text style={[styles.likeButtonText, item.isLiked && styles.likedButtonText]}>
+              {item.isLiked ? '❤️' : '🤍'}
+            </Text>
+          </TouchableOpacity>
         )}
 
-        {/* Debug: Show image index in development */}
-        {__DEV__ && (
-          <View style={styles.debugIndex}>
-            <Text style={styles.debugText}>{index}</Text>
-          </View>
-        )}
+
       </TouchableOpacity>
     );
-  });
+  }), [imageSize, loadedImages, onImagePress, toggleImageSelection, onProfileImageSelect]);
 
-  // ✅ FIX: Include all dependencies in renderItem callback
-  const renderItem = useCallback(({ item, index }) => (
-    <OptimizedImageItem item={item} index={index} />
-  ), [imageSize, onImagePress]); // ✅ Added missing onImagePress dependency
+  // FIXED: Stable render item function
+  const renderItem = useCallback(({ item, index }) => {
+    return <ImageItem item={item} index={index} />;
+  }, [ImageItem]);
 
-  // ✅ Render footer with loading indicator for infinite scroll
-  const renderFooter = useCallback(() => {
+  // FIXED: Stable key extractor
+  const keyExtractor = useCallback((item, index) => {
+    if (!item || !item.id) {
+      return `empty_${index}`;
+    }
+    // FIXED: Use more stable key that doesn't change on re-renders
+    return `${item.id}`;
+  }, []);
+
+  // FIXED: Memoized empty component
+  const EmptyComponent = useMemo(() => () => (
+    <View style={styles.emptyContainer}>
+      <Text style={styles.emptyIcon}>📷</Text>
+      <Text style={styles.emptyTitle}>No Photos</Text>
+      <Text style={styles.emptyMessage}>
+        Photos will appear here once uploaded
+      </Text>
+    </View>
+  ), []);
+
+  // FIXED: Memoized footer component
+  const FooterComponent = useMemo(() => () => {
     if (!loading) return null;
     
     return (
@@ -274,135 +241,58 @@ const ImageGrid = ({
     );
   }, [loading]);
 
-  // ✅ Handle end reached for infinite scroll with debouncing
-  const handleEndReached = useCallback(() => {
-    if (hasMoreImages && !loading && onLoadMore && isMountedRef.current) {
-      onLoadMore();
-    }
-  }, [hasMoreImages, loading, onLoadMore]);
-
-  // ✅ Memoized separator component
-  const ItemSeparator = useMemo(() => 
-    () => <View style={{ height: imageSpacing }} />, 
-    [imageSpacing]
-  );
-
-  // ✅ Memoized empty component
-  const EmptyComponent = useMemo(() => 
-    () => (
-      <View style={styles.emptyContainer}>
-        <Text style={styles.emptyIcon}>📷</Text>
-        <Text style={styles.emptyTitle}>No photos yet</Text>
-        <Text style={styles.emptyMessage}>
-          Photos will appear here once they're uploaded to Firebase Storage
-        </Text>
-      </View>
-    ), 
-    []
-  );
-
-  // ✅ Optimized key extractor
-  const keyExtractor = useCallback((item, index) => `${item.id}_${index}`, []);
-
-  // ✅ Get item layout for better performance (only for single column)
-  const getItemLayout = useCallback((data, index) => {
-    if (numColumns === 1) {
-      return {
-        length: imageSize + imageSpacing,
-        offset: (imageSize + imageSpacing) * index,
-        index,
-      };
-    }
-    return null; // Let FlatList calculate for multi-column
-  }, [imageSize, imageSpacing, numColumns]);
-
-  // ✅ Handle data changes and scroll to top when needed
-  const onDataChange = useCallback(() => {
-    if (flatListRef.current && images.length > 0) {
-      // Scroll to top when data changes significantly
-      try {
-        flatListRef.current.scrollToOffset({ offset: 0, animated: false });
-      } catch (error) {
-        Logger.warn('Failed to scroll to top:', error);
-      }
-    }
-  }, [images.length]);
-
-  // ✅ Memoize content container style
+  // FIXED: Memoized content container style
   const contentContainerStyle = useMemo(() => [
     styles.gridContent,
-    images.length === 0 && styles.gridContentEmpty
-  ], [images.length]);
+    safeImages.length === 0 && styles.gridContentEmpty
+  ], [safeImages.length]);
 
-  // ✅ Memoize column wrapper style
+  // FIXED: Memoized column wrapper style
   const columnWrapperStyle = useMemo(() => 
-    numColumns > 1 ? styles.row : null, 
-    [numColumns]
+    safeNumColumns > 1 ? styles.row : null, 
+    [safeNumColumns]
   );
+
+  // FIXED: Memoized refresh control
+  const refreshControl = useMemo(() => {
+    if (!onRefresh) return undefined;
+    
+    return (
+      <RefreshControl
+        refreshing={refreshing || false}
+        onRefresh={onRefresh}
+        colors={[Colors.primary]}
+        tintColor={Colors.primary}
+      />
+    );
+  }, [onRefresh, refreshing]);
 
   return (
     <View style={styles.container}>
       <FlatList
-        ref={flatListRef}
-        key={`${numColumns}_${width}`} // ✅ Force re-render when columns or width changes
-        data={images}
+        key={`${safeNumColumns}_${safeDimensions.width}`}
+        data={safeImages}
         renderItem={renderItem}
         keyExtractor={keyExtractor}
-        numColumns={numColumns}
+        numColumns={safeNumColumns}
         showsVerticalScrollIndicator={false}
         contentContainerStyle={contentContainerStyle}
         columnWrapperStyle={columnWrapperStyle}
-        ItemSeparatorComponent={ItemSeparator}
         ListEmptyComponent={EmptyComponent}
-        ListFooterComponent={renderFooter}
+        ListFooterComponent={FooterComponent}
         
-        // ✅ Performance optimizations with proper cleanup
+        // SIMPLE: Performance optimizations
         removeClippedSubviews={true}
-        maxToRenderPerBatch={15}
-        updateCellsBatchingPeriod={50}
-        initialNumToRender={20}
-        windowSize={10}
-        getItemLayout={getItemLayout}
+        maxToRenderPerBatch={10}
+        initialNumToRender={15}
+        windowSize={5}
         
-        // ✅ Pull to refresh
-        refreshControl={onRefresh ? (
-          <RefreshControl
-            refreshing={refreshing}
-            onRefresh={onRefresh}
-            colors={[Colors.primary]}
-            tintColor={Colors.primary}
-            title="Pull to refresh photos"
-            titleColor={Colors.textSecondary}
-          />
-        ) : undefined}
+        // FIXED: Memoized refresh control
+        refreshControl={refreshControl}
         
-        // ✅ Infinite scroll with proper debouncing
-        onEndReached={handleEndReached}
-        onEndReachedThreshold={0.5}
-        
-        // ✅ Additional performance and accessibility props
-        legacyImplementation={false}
-        maintainVisibleContentPosition={{
-          minIndexForVisible: 0,
-          autoscrollToTopThreshold: 100,
-        }}
-        
-        // ✅ Error boundary handling
+        // SIMPLE: Error handling
         onScrollToIndexFailed={(info) => {
           Logger.warn('Scroll to index failed:', info);
-          // Attempt to scroll to a safe index
-          setTimeout(() => {
-            if (flatListRef.current && info.index < images.length) {
-              try {
-                flatListRef.current.scrollToIndex({ 
-                  index: Math.min(info.index, images.length - 1), 
-                  animated: false 
-                });
-              } catch (error) {
-                Logger.error('Failed to recover from scroll error:', error);
-              }
-            }
-          }, 100);
         }}
       />
     </View>
@@ -434,8 +324,6 @@ const styles = StyleSheet.create({
     width: '100%',
     height: '100%',
   },
-  
-  // Skeleton overlay
   skeletonOverlay: {
     position: 'absolute',
     top: 0,
@@ -444,28 +332,6 @@ const styles = StyleSheet.create({
     bottom: 0,
     zIndex: 1,
   },
-  
-  // ✅ FIX: Full quality loading overlay
-  fullQualityLoadingOverlay: {
-    position: 'absolute',
-    top: 4,
-    left: 4,
-    backgroundColor: 'rgba(0, 0, 0, 0.7)',
-    borderRadius: 12,
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-    flexDirection: 'row',
-    alignItems: 'center',
-    zIndex: 5,
-  },
-  loadingText: {
-    color: 'white',
-    fontSize: 10,
-    fontWeight: 'bold',
-    marginLeft: 4,
-  },
-  
-  // Error state styles
   errorOverlay: {
     position: 'absolute',
     top: 0,
@@ -486,8 +352,6 @@ const styles = StyleSheet.create({
     color: Colors.textSecondary,
     textAlign: 'center',
   },
-  
-  // Selection styles
   selectedOverlay: {
     position: 'absolute',
     top: 0,
@@ -512,8 +376,6 @@ const styles = StyleSheet.create({
     color: Colors.surface,
     fontWeight: 'bold',
   },
-  
-  // Cache indicator
   cacheIndicator: {
     position: 'absolute',
     top: 6,
@@ -525,50 +387,33 @@ const styles = StyleSheet.create({
     height: 8,
     borderRadius: 4,
     backgroundColor: '#4CAF50',
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 1 },
-    shadowOpacity: 0.3,
-    shadowRadius: 1,
-    elevation: 2,
   },
-  
-  // ✅ FIX: HD quality indicator
-  hdIndicator: {
+  likeButton: {
     position: 'absolute',
-    bottom: 4,
-    right: 4,
-    backgroundColor: 'rgba(76, 175, 80, 0.9)',
-    borderRadius: 8,
-    paddingHorizontal: 4,
-    paddingVertical: 2,
-    zIndex: 4,
-  },
-  hdText: {
-    color: 'white',
-    fontSize: 8,
-    fontWeight: 'bold',
-  },
-  
-  // Debug styles (only in development)
-  debugIndex: {
-    position: 'absolute',
-    top: 4,
-    left: 4,
-    backgroundColor: 'rgba(0, 0, 0, 0.7)',
-    borderRadius: 10,
-    width: 20,
-    height: 20,
+    bottom: 6,
+    right: 6,
+    backgroundColor: 'rgba(255, 255, 255, 0.9)',
+    borderRadius: 15,
+    width: 30,
+    height: 30,
     justifyContent: 'center',
     alignItems: 'center',
     zIndex: 4,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 1 },
+    shadowOpacity: 0.2,
+    shadowRadius: 2,
+    elevation: 2,
   },
-  debugText: {
-    color: 'white',
-    fontSize: 10,
-    fontWeight: 'bold',
+  likeButtonText: {
+    fontSize: 14,
   },
-  
-  // Footer styles
+  likedButton: {
+    backgroundColor: 'rgba(255, 192, 203, 0.9)',
+  },
+  likedButtonText: {
+    fontSize: 14,
+  },
   footerContainer: {
     padding: 20,
     alignItems: 'center',
@@ -578,8 +423,6 @@ const styles = StyleSheet.create({
     color: Colors.textSecondary,
     fontSize: 14,
   },
-  
-  // Empty state styles
   emptyContainer: {
     flex: 1,
     justifyContent: 'center',
@@ -604,6 +447,8 @@ const styles = StyleSheet.create({
     textAlign: 'center',
     lineHeight: 20,
   },
+  
+
 });
 
 export default ImageGrid;

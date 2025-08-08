@@ -4,8 +4,34 @@ import AppNavigator from './src/navigation/AppNavigator';
 import ErrorBoundary from './src/components/common/ErrorBoundary'; // 🔧 FIX: Add error boundary
 import { StatusBar } from 'expo-status-bar';
 import { StyleSheet, Text, View, Dimensions } from 'react-native';
+import SentryService from './src/services/SentryService';
+import Logger from './src/utils/Logger';
 
 export default function App() {
+  // Initialize Sentry on app start
+  React.useEffect(() => {
+    try {
+      const sentryInitialized = SentryService.initialize();
+      if (sentryInitialized) {
+        Logger.info('Sentry initialized successfully');
+        
+        // Track app launch
+        SentryService.trackEvent('app_launched', {
+          timestamp: new Date().toISOString(),
+          platform: 'ios',
+        });
+        
+        // Set app context
+        SentryService.setContext('app', {
+          version: '1.0.0',
+          environment: __DEV__ ? 'development' : 'production',
+        });
+      }
+    } catch (error) {
+      Logger.error('Failed to initialize Sentry', error);
+    }
+  }, []);
+
   return (
     <GestureHandlerRootView style={{ flex: 1 }}>
       <ErrorBoundary>

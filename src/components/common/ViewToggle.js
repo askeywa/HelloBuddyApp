@@ -2,7 +2,18 @@ import React from 'react';
 import { View, TouchableOpacity, Text, StyleSheet } from 'react-native';
 import { Colors } from '../../constants/Colors';
 
-const ViewToggle = ({ viewMode, onViewModeChange }) => {
+const ViewToggle = ({ viewMode = 'list', onViewModeChange }) => {
+  // SIMPLE: Null safety for props
+  const safeViewMode = viewMode || 'list';
+  const safeOnChange = onViewModeChange || (() => {});
+
+  // SIMPLE: Handle button press
+  const handlePress = (mode) => {
+    if (mode && mode !== safeViewMode) {
+      safeOnChange(mode);
+    }
+  };
+
   return (
     <View style={styles.container}>
       {/* List View Button */}
@@ -10,18 +21,21 @@ const ViewToggle = ({ viewMode, onViewModeChange }) => {
         style={[
           styles.toggleButton,
           styles.leftButton,
-          viewMode === 'list' && styles.activeButton,
+          safeViewMode === 'list' && styles.activeButton,
         ]}
-        onPress={() => onViewModeChange('list')}
+        onPress={() => handlePress('list')}
         activeOpacity={0.7}
       >
-        <Text style={styles.toggleIcon}>☰</Text>
-        <Text
-          style={[
-            styles.toggleText,
-            viewMode === 'list' && styles.activeText,
-          ]}
-        >
+        <Text style={[
+          styles.toggleIcon,
+          safeViewMode === 'list' && styles.activeIcon,
+        ]}>
+          ☰
+        </Text>
+        <Text style={[
+          styles.toggleText,
+          safeViewMode === 'list' && styles.activeText,
+        ]}>
           List
         </Text>
       </TouchableOpacity>
@@ -31,18 +45,21 @@ const ViewToggle = ({ viewMode, onViewModeChange }) => {
         style={[
           styles.toggleButton,
           styles.rightButton,
-          viewMode === 'grid' && styles.activeButton,
+          safeViewMode === 'grid' && styles.activeButton,
         ]}
-        onPress={() => onViewModeChange('grid')}
+        onPress={() => handlePress('grid')}
         activeOpacity={0.7}
       >
-        <Text style={styles.toggleIcon}>⊞</Text>
-        <Text
-          style={[
-            styles.toggleText,
-            viewMode === 'grid' && styles.activeText,
-          ]}
-        >
+        <Text style={[
+          styles.toggleIcon,
+          safeViewMode === 'grid' && styles.activeIcon,
+        ]}>
+          ⊞
+        </Text>
+        <Text style={[
+          styles.toggleText,
+          safeViewMode === 'grid' && styles.activeText,
+        ]}>
           Grid
         </Text>
       </TouchableOpacity>
@@ -53,11 +70,11 @@ const ViewToggle = ({ viewMode, onViewModeChange }) => {
 const styles = StyleSheet.create({
   container: {
     flexDirection: 'row',
-    backgroundColor: Colors.background,
+    backgroundColor: Colors.background || '#FFFFFF',
     borderRadius: 8,
     padding: 2,
     borderWidth: 1,
-    borderColor: Colors.border,
+    borderColor: Colors.border || '#E5E5E5',
   },
   toggleButton: {
     flexDirection: 'row',
@@ -73,21 +90,25 @@ const styles = StyleSheet.create({
     marginLeft: 1,
   },
   activeButton: {
-    backgroundColor: Colors.primary,
+    backgroundColor: Colors.primary || '#007AFF',
   },
   toggleIcon: {
     fontSize: 14,
     marginRight: 4,
-    color: Colors.textSecondary,
+    color: Colors.textSecondary || '#666666',
+  },
+  activeIcon: {
+    color: Colors.surface || '#FFFFFF',
   },
   toggleText: {
     fontSize: 14,
     fontWeight: '500',
-    color: Colors.textSecondary,
+    color: Colors.textSecondary || '#666666',
   },
   activeText: {
-    color: Colors.surface,
+    color: Colors.surface || '#FFFFFF',
   },
 });
 
-export default ViewToggle;
+// SIMPLE: Export with memo for performance
+export default React.memo(ViewToggle);

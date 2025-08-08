@@ -38,12 +38,12 @@ export default {
   expo: {
     name: "HelloBuddyApp",
     slug: "hello-buddy-app",
-    version: "1.0.0",
+    version: "1.0.1",
     orientation: "portrait",
     icon: "./assets/icon.png",
     userInterfaceStyle: "automatic", // Supports dark/light mode
     splash: {
-      image: "./assets/splash.png",
+      image: "./assets/splash-icon.png",
       resizeMode: "contain",
       backgroundColor: "#ffffff"
     },
@@ -122,7 +122,7 @@ export default {
       maxCacheSize: process.env.MAX_CACHE_SIZE || "500", // MB
       imageQuality: process.env.IMAGE_QUALITY || "medium",
       enableOfflineMode: process.env.ENABLE_OFFLINE_MODE !== "false",
-      logLevel: process.env.LOG_LEVEL || (__DEV__ ? "debug" : "info"),
+      logLevel: process.env.LOG_LEVEL || (process.env.NODE_ENV === "development" ? "debug" : "info"),
       
       // 🔧 Feature flags
       enableImagePreloading: process.env.ENABLE_IMAGE_PRELOADING !== "false",
@@ -138,7 +138,12 @@ export default {
       crashReportingEnabled: process.env.CRASH_REPORTING_ENABLED === "true",
       
       // Internal flags
-      hasValidEnvironment: hasValidEnv
+      hasValidEnvironment: hasValidEnv,
+      
+      // 🔗 EAS Configuration
+      eas: {
+        projectId: "e68c8a0b-26d3-4d1a-8d89-098b841422d1"
+      }
     },
     
     // 🚀 Performance and build optimizations
@@ -153,7 +158,7 @@ export default {
     
     // 🎨 UI/UX optimizations
     notification: {
-      icon: "./assets/notification-icon.png",
+      icon: "./assets/icon.png",
       color: "#ffffff"
     },
     

@@ -3,192 +3,145 @@ import NetInfo from '@react-native-community/netinfo';
 import Logger from '../utils/Logger';
 
 const useNetworkStatus = (debounceMs = 1000) => {
+  // SIMPLE: Basic state with safe defaults
   const [isConnected, setIsConnected] = useState(true);
   const [connectionType, setConnectionType] = useState('unknown');
   const [isInitialLoad, setIsInitialLoad] = useState(true);
   
-  // ✅ CRITICAL FIX: Better ref management and cleanup
   const isMountedRef = useRef(true);
-  const lastStateRef = useRef({ isConnected: true, type: 'unknown' });
-  const initialLoadRef = useRef(true);
-  const currentDebounceRef = useRef(null);
+  const debounceTimeoutRef = useRef(null);
 
-  // ✅ FIX: Memoize the network state update function
-  const updateNetworkState = useCallback((newState, immediate = false) => {
-    if (!isMountedRef.current) return;
-
-    // Clear previous debounce
-    if (currentDebounceRef.current) {
-      clearTimeout(currentDebounceRef.current);
-      currentDebounceRef.current = null;
+  // SIMPLE: Update network state with null safety - FIXED: Remove from dependencies
+  const updateNetworkState = useCallback((state, immediate = false) => {
+    if (!isMountedRef.current || !state) {
+      return;
     }
 
-    // Check for actual changes
-    const hasChanged = (
-      newState.isConnected !== lastStateRef.current.isConnected ||
-      newState.type !== lastStateRef.current.type
-    );
-
-    if (hasChanged) {
-      Logger.debug('Network state change detected:', {
-        from: lastStateRef.current,
-        to: newState,
-        immediate,
-        debounceMs
-      });
-
-      const applyUpdate = () => {
-        if (isMountedRef.current) {
-          setIsConnected(newState.isConnected);
-          setConnectionType(newState.type);
-          lastStateRef.current = newState;
-          
-          // Mark initial load as complete
-          if (initialLoadRef.current) {
-            setIsInitialLoad(false);
-            initialLoadRef.current = false;
-          }
-          
-          Logger.info('Network state updated:', newState);
-        }
-        currentDebounceRef.current = null;
-      };
-
-      if (immediate || isInitialLoad) {
-        applyUpdate();
-      } else {
-        currentDebounceRef.current = setTimeout(applyUpdate, debounceMs);
-      }
+    // SIMPLE: Clear any existing timeout
+    if (debounceTimeoutRef.current) {
+      clearTimeout(debounceTimeoutRef.current);
+      debounceTimeoutRef.current = null;
     }
-  }, [debounceMs, isInitialLoad]);
 
-  useEffect(() => {
-    isMountedRef.current = true;
-    
-    // ✅ CRITICAL FIX: Get initial state immediately without debouncing
-    const getInitialState = async () => {
-      try {
-        const state = await NetInfo.fetch();
+    // SIMPLE: Extract safe values
+    const safeIsConnected = state.isConnected === true;
+    const safeConnectionType = state.type || 'unknown';
+
+    const applyUpdate = () => {
+      if (isMountedRef.current) {
+        setIsConnected(safeIsConnected);
+        setConnectionType(safeConnectionType);
+        setIsInitialLoad(false);
         
-        const initialState = {
-          isConnected: state.isConnected ?? true,
-          type: state.type || 'unknown'
-        };
-        
-        updateNetworkState(initialState, true);
-        
-        Logger.debug('Initial network state:', {
-          isConnected: state.isConnected,
-          type: state.type,
-          details: state.details
+        Logger.info('Network state updated:', {
+          isConnected: safeIsConnected,
+          type: safeConnectionType
         });
-        
-      } catch (error) {
-        Logger.error('Failed to fetch initial network state:', error);
-        
-        // Fallback to default connected state
-        if (isMountedRef.current) {
-          updateNetworkState({ isConnected: true, type: 'unknown' }, true);
-        }
       }
     };
 
-    getInitialState();
+    if (immediate) {
+      applyUpdate();
+    } else {
+      debounceTimeoutRef.current = setTimeout(applyUpdate, debounceMs);
+    }
+  }, [debounceMs]); // FIXED: Only include primitive values
 
-    // ✅ CRITICAL FIX: Better cleanup and ref management for network listener
+  // SIMPLE: Get initial network state
+  const getInitialState = useCallback(async () => {
+    try {
+      const state = await NetInfo.fetch();
+      updateNetworkState(state, true);
+    } catch (error) {
+      Logger.error('Failed to get initial network state:', error);
+      // SIMPLE: Fallback to connected state
+      if (isMountedRef.current) {
+        setIsConnected(true);
+        setConnectionType('unknown');
+        setIsInitialLoad(false);
+      }
+    }
+  }, [updateNetworkState]);
+
+  // SIMPLE: Setup network listener - FIXED: Remove function dependencies
+  useEffect(() => {
+    isMountedRef.current = true;
+    
+    // FIXED: Call getInitialState directly without dependency
+    const initNetwork = async () => {
+      try {
+        const state = await NetInfo.fetch();
+        updateNetworkState(state, true);
+      } catch (error) {
+        Logger.error('Failed to get initial network state:', error);
+        if (isMountedRef.current) {
+          setIsConnected(true);
+          setConnectionType('unknown');
+          setIsInitialLoad(false);
+        }
+      }
+    };
+    
+    initNetwork();
+    
+    // Setup listener with null safety
     const unsubscribe = NetInfo.addEventListener(state => {
-      if (!isMountedRef.current) return;
-
-      const newState = {
-        isConnected: state.isConnected ?? true,
-        type: state.type || 'unknown'
-      };
-
-      updateNetworkState(newState, false);
+      if (isMountedRef.current && state) {
+        updateNetworkState(state, false);
+      }
     });
 
     return () => {
       isMountedRef.current = false;
       
-      // ✅ CRITICAL FIX: Clear current debounce ref
-      if (currentDebounceRef.current) {
-        clearTimeout(currentDebounceRef.current);
-        currentDebounceRef.current = null;
+      // SIMPLE: Clear timeout
+      if (debounceTimeoutRef.current) {
+        clearTimeout(debounceTimeoutRef.current);
+        debounceTimeoutRef.current = null;
       }
       
-      // ✅ CRITICAL FIX: Proper unsubscribe handling
+      // SIMPLE: Unsubscribe safely
       if (unsubscribe && typeof unsubscribe === 'function') {
         try {
           unsubscribe();
         } catch (error) {
-          Logger.warn('Error during network listener cleanup:', error);
+          Logger.warn('Error during network cleanup:', error);
         }
       }
     };
-  }, [updateNetworkState]);
+  }, []); // FIXED: Empty dependency array
 
-  // ✅ FIX: Additional cleanup effect for debounce
-  useEffect(() => {
-    return () => {
-      if (currentDebounceRef.current) {
-        clearTimeout(currentDebounceRef.current);
-        currentDebounceRef.current = null;
-      }
-    };
-  }, []);
-
-  // ✅ FIX: Memoize manual refresh function
+  // SIMPLE: Manual refresh function
   const refreshNetworkState = useCallback(async () => {
     try {
       const state = await NetInfo.fetch();
-      
-      const newState = {
-        isConnected: state.isConnected ?? true,
-        type: state.type || 'unknown'
-      };
-      
-      updateNetworkState(newState, true);
-      
-      Logger.info('Network state manually refreshed:', newState);
+      if (state) {
+        updateNetworkState(state, true);
+      }
       return state;
-      
     } catch (error) {
       Logger.error('Failed to refresh network state:', error);
       throw error;
     }
   }, [updateNetworkState]);
 
-  // ✅ FIX: Memoize helper functions to prevent unnecessary re-renders
-  const isConnectionStable = useCallback(() => {
-    return !isInitialLoad && connectionType !== 'unknown';
-  }, [isInitialLoad, connectionType]);
-
+  // SIMPLE: Helper functions with null safety
   const getConnectionQuality = useCallback(() => {
     if (!isConnected) return 'offline';
     
     switch (connectionType) {
       case 'wifi':
+      case 'ethernet':
         return 'excellent';
       case 'cellular':
         return 'good';
-      case 'ethernet':
-        return 'excellent';
       case 'bluetooth':
         return 'poor';
-      case 'wimax':
-        return 'good';
-      case 'vpn':
-        return 'good';
-      case 'other':
-        return 'fair';
-      case 'none':
-        return 'offline';
       default:
-        return 'unknown';
+        return 'fair';
     }
   }, [isConnected, connectionType]);
 
-  // ✅ FIX: Add connection speed estimation
   const getConnectionSpeed = useCallback(() => {
     if (!isConnected) return 'offline';
     
@@ -198,28 +151,20 @@ const useNetworkStatus = (debounceMs = 1000) => {
         return 'fast';
       case 'cellular':
         return 'medium';
-      case 'bluetooth':
-      case 'wimax':
-        return 'slow';
       default:
-        return 'unknown';
+        return 'slow';
     }
   }, [isConnected, connectionType]);
 
-  // ✅ FIX: Add helper to check if connection is metered
-  const isConnectionMetered = useCallback(() => {
-    return connectionType === 'cellular';
-  }, [connectionType]);
-
-  // ✅ FIX: Memoize return object to prevent unnecessary re-renders
+  // SIMPLE: Return object with null safety
   return {
-    isConnected,
-    connectionType,
-    isInitialLoad,
-    isConnectionStable: isConnectionStable(),
+    isConnected: Boolean(isConnected),
+    connectionType: connectionType || 'unknown',
+    isInitialLoad: Boolean(isInitialLoad),
+    isConnectionStable: !isInitialLoad && connectionType !== 'unknown',
     connectionQuality: getConnectionQuality(),
     connectionSpeed: getConnectionSpeed(),
-    isConnectionMetered: isConnectionMetered(),
+    isConnectionMetered: connectionType === 'cellular',
     refreshNetworkState,
   };
 };
